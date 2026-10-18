@@ -82,6 +82,11 @@ export interface ScheduleRecord {
   endPeriodNo: number;
   scheduleStatus: string;
   scheduleType: string;
+  // Room allocation (see docs/mongodb-schema.md §4).
+  roomId?: string | null;
+  roomNumber?: string | null;
+  building?: Building | null;
+  roomType?: RoomType | null;
 }
 
 export interface UserRecord {
@@ -126,6 +131,23 @@ export interface AcademicTermRecord {
   startDate: string | null;
   endDate: string | null;
   status: string;
+}
+
+/** Room kinds — a LECTURE session belongs in a CLASS room, a LAB session in a LAB room. */
+export type RoomType = 'CLASS' | 'LAB';
+/** Campus buildings. */
+export type Building = 'MAIN' | 'NEW';
+
+export interface RoomRecord {
+  roomId: string;
+  roomNumber: string;
+  roomType: RoomType;
+  building: Building;
+  capacity: number;
+  /** false = structurally present but not schedulable. */
+  isActive: boolean;
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
 export interface ResultBatchRecord {
@@ -579,7 +601,7 @@ export type LobbyStatus = 'OPEN' | 'GENERATING' | 'COMPLETED' | 'CANCELLED';
 export type ScheduleStatus = 'PENDING' | 'CONFIRMED' | 'CANCELLED';
 export type ScheduleType = 'COURSE' | 'LMS' | 'ASSIGNMENT' | 'BREAK';
 export type MeetingType = 'LECTURE' | 'LAB';
-export type AssignmentStatus = 'ACTIVE' | 'INACTIVE' | 'COMPLETED';
+export type AssignmentStatus = 'PENDING' | 'ACTIVE' | 'COMPLETED' | 'CANCELLED';
 
 export const MEETING_TYPE_LABELS: Record<MeetingType, string> = {
   LECTURE: 'Lecture',
@@ -608,6 +630,12 @@ export interface ScheduleResponse {
   meetingType: MeetingType | null;
   sections: string[];
   staffNames: string[];
+  // Room allocation. `roomId` is null when the session has no room yet (a draft
+  // that has not been room-assigned). See docs/mongodb-schema.md §4.
+  roomId: string | null;
+  roomNumber: string | null;
+  building: Building | null;
+  roomType: RoomType | null;
   createdAt: string;
 }
 
@@ -821,7 +849,7 @@ export interface InviteLobbyMemberRequest {
   staffId: string;
 }
 
-function queryString(params: Record<string, string | number | undefined | null>): string {
+function queryString(params: Record<string, string | number | boolean | undefined | null>): string {
   const parts = Object.entries(params)
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
@@ -1094,6 +1122,36 @@ export function deleteCourse(courseId: string): Promise<void> {
   return apiFetch(`/api/courses/${courseId}`, { method: 'DELETE' });
 }
 
+// ---------- Rooms ----------
+
+export function getRooms(params?: {
+  building?: Building;
+  roomType?: RoomType;
+  isActive?: boolean;
+}): Promise<RoomRecord[]> {
+  return apiFetch(`/api/rooms${queryString(params ?? {})}`);
+}
+
+export interface RoomRequest {
+  roomNumber: string;
+  roomType: RoomType;
+  building: Building;
+  capacity: number;
+  isActive?: boolean;
+}
+
+export function createRoom(request: RoomRequest): Promise<RoomRecord> {
+  return apiFetch('/api/rooms', { method: 'POST', body: JSON.stringify(request) });
+}
+
+export function updateRoom(roomId: string, request: Partial<RoomRequest>): Promise<RoomRecord> {
+  return apiFetch(`/api/rooms/${roomId}`, { method: 'PUT', body: JSON.stringify(request) });
+}
+
+export function deleteRoom(roomId: string): Promise<void> {
+  return apiFetch(`/api/rooms/${roomId}`, { method: 'DELETE' });
+}
+
 // ---------- Meeting requirements ----------
 
 export function getMeetingRequirements(params?: {
@@ -1289,6 +1347,8 @@ export interface CreateScheduleRequest {
   scheduleType: ScheduleType;
   scheduleStatus?: ScheduleStatus | null;
   meetingType?: MeetingType | null;
+  /** Room to place the session in (optional — drafts may be room-less). */
+  roomId?: string | null;
 }
 
 /** Re-create a schedule in a draft generation (used to undo a delete). */

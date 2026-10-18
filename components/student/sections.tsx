@@ -97,6 +97,7 @@ function buildDayCells(schedules: ScheduleRecord[]): (StudentDayCell | null)[] {
       const cur = merged[seg.row] ?? { text: [], sub: [], span: 0 };
       if (!cur.text.includes(s.courseCode)) cur.text.push(s.courseCode);
       if (s.staffName && !cur.sub.includes(s.staffName)) cur.sub.push(s.staffName);
+      if (s.roomNumber && !cur.sub.includes(`Room ${s.roomNumber}`)) cur.sub.push(`Room ${s.roomNumber}`);
       cur.span = Math.max(cur.span, seg.span);
       merged[seg.row] = cur;
     }

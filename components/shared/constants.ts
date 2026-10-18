@@ -72,6 +72,7 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
         { icon: 'ClipboardCheck', label: 'Roll Call', id: 'roll-call' },
         { icon: 'CalendarDays', label: 'Timetable', id: 'timetable' },
         { icon: 'CalendarCog', label: 'Timetable Generation', id: 'timetable-generation' },
+        { icon: 'DoorOpen', label: 'Rooms', id: 'rooms' },
       ],
     },
     {
@@ -107,6 +108,7 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
         { icon: 'FileText', label: 'Exam Results', id: 'exam-results' },
         { icon: 'ClipboardCheck', label: 'Roll Call', id: 'roll-call' },
         { icon: 'CalendarDays', label: 'Timetable', id: 'timetable' },
+        { icon: 'DoorOpen', label: 'Rooms', id: 'rooms' },
       ],
     },
     {

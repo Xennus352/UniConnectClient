@@ -38,6 +38,7 @@ const iconMap: Record<string, React.ComponentType<any>> = {
   Landmark: Icons.Landmark,
   History: Icons.History,
   ClipboardList: Icons.ClipboardList,
+  DoorOpen: Icons.DoorOpen,
 };
 
 interface SidebarProps {

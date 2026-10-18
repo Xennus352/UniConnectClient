@@ -36,6 +36,7 @@ export { default as MessagesSection } from '@/components/shared/MessagesSection'
 export { default as ActivitySection } from '@/components/shared/ActivitySection';
 export { default as LostFoundSection } from '@/components/shared/LostFoundSection';
 export { default as AnnouncementsSection } from '@/components/shared/AnnouncementsSection';
+export { default as RoomsSection } from '@/components/shared/RoomsSection';
 import BlockedSection from '@/components/shared/BlockedSection';
 
 const initialsOf = (name: string) =>

@@ -28,6 +28,7 @@ import {
   XCircle, Blocks, Layers, ShieldCheck, Send, Move,
   ClipboardCheck,
   History, Undo2, Redo2,
+  DoorOpen,
 } from 'lucide-react';
 import Link from 'next/link';
 import { fmt12h, fmtRange12 } from '@/components/shared/time';
@@ -1368,7 +1369,7 @@ function ScheduleCard({
       onClick={onClick ? (e) => { e.stopPropagation(); onClick(); } : undefined}
       title={isSpecial
         ? meta.label
-        : `${schedule.courseCode} \u00b7 ${schedule.courseName}${schedule.staffNames.length > 0 ? ' \u00b7 ' + schedule.staffNames.join(', ') : schedule.staffName ? ' \u00b7 ' + schedule.staffName : ''}`}
+        : `${schedule.courseCode} \u00b7 ${schedule.courseName}${schedule.staffNames.length > 0 ? ' \u00b7 ' + schedule.staffNames.join(', ') : schedule.staffName ? ' \u00b7 ' + schedule.staffName : ''}${schedule.roomNumber ? ' \u00b7 Room ' + schedule.roomNumber : ''}`}
       className={editable && !isSpecial ? 'cursor-grab active:cursor-grabbing' : ''}
       style={{
         background: cardBg,
@@ -1423,6 +1424,27 @@ function ScheduleCard({
           }}
         >
           {isLab ? 'Lab' : 'Lecture'}
+        </span>
+      )}
+      {!isSpecial && !cancelled && schedule.roomNumber && (
+        <span
+          title={`Room ${schedule.roomNumber}${schedule.building ? ' \u00b7 ' + (schedule.building === 'NEW' ? 'New Building' : 'Main Building') : ''}`}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 3,
+            fontSize: 9.5,
+            fontWeight: 700,
+            color: 'var(--text-light)',
+            lineHeight: 1,
+            maxWidth: '100%',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <DoorOpen size={10} style={{ flexShrink: 0 }} />
+          {schedule.roomNumber}
         </span>
       )}
       {editable && !isSpecial && (
