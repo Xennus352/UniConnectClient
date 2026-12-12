@@ -1,12 +1,12 @@
 'use client';
 
 import PageLayout from '@/components/shared/PageLayout';
-import { RollCallSection } from '@/components/admin/sections';
+import { RollCallWorkspace } from '@/components/lecturer/sections';
 
 export default function RollCallPage() {
   return (
     <PageLayout role="admin">
-      <RollCallSection />
+      <RollCallWorkspace scope="all" allowExport />
     </PageLayout>
   );
 }

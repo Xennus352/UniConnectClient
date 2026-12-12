@@ -1,12 +1,12 @@
 'use client';
 
 import PageLayout from '@/components/shared/PageLayout';
-import { LecturersSection } from '@/components/admin/sections';
+import { DepartmentLecturersSection } from '@/components/lecturer/DepartmentLecturers';
 
-export default function LecturersPage() {
+export default function AdminLecturersPage() {
   return (
     <PageLayout role="admin">
-      <LecturersSection />
+      <DepartmentLecturersSection mode="admin" />
     </PageLayout>
   );
 }

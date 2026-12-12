@@ -21,10 +21,10 @@ import type {
   StudentRecord, UserRecord,
 } from '@/components/shared/api';
 import { useUniversityData } from '@/components/shared/useUniversityData';
-import { useSupabase } from '@/utils/supabase/client';
-import { useConversations, useEvents, useEventRegistrations } from '@/lib/supabase/hooks';
+import { useConversations, useEvents, useEventRegistrations } from '@/lib/hooks';
 import { useSession } from '@/components/shared/session';
 import { useMyProfile } from '@/components/shared/useMyProfile';
+import { useUserSettings } from '@/components/shared/useUserSettings';
 export { default as FeedSection } from '@/components/shared/FeedSection';
 export { default as MessagesSection } from '@/components/shared/MessagesSection';
 export { default as ActivitySection } from '@/components/shared/ActivitySection';
@@ -60,11 +60,10 @@ function timeLabel(ts: number): string {
 export function Dashboard() {
   const { user: session } = useSession();
   const me = session?.email ?? '';
-  const supabase = useSupabase();
-  const { conversations, loading: convLoading } = useConversations(supabase, me);
-  const { events, loading: eventsLoading } = useEvents(supabase);
+  const { conversations, loading: convLoading } = useConversations(me);
+  const { events, loading: eventsLoading } = useEvents();
   const eventIds = useMemo(() => (events ?? []).map((e) => e.id), [events]);
-  const { registrations } = useEventRegistrations(supabase, eventIds, me);
+  const { registrations } = useEventRegistrations(eventIds, me);
   const { data: users, loading: usersLoading } = useUniversityData<UserRecord[]>(
     useCallback(() => apiFetch<UserRecord[]>('/api/users'), [])
   );
@@ -423,9 +422,19 @@ export function AnnouncementsSection() {
 
 export function SettingsSection() {
   const [settingsTab, setSettingsTab] = useState('Profile');
-  const [notifPrefs, setNotifPrefs] = useState({ push: true, emailDigest: false, messageAlerts: true, eventReminders: true });
   const { user: session } = useSession();
   const { profile, loading } = useMyProfile();
+  const {
+    settings: userSettings,
+    loading: settingsLoading,
+    savingProfile,
+    savingNotifications,
+    setProfileField,
+    setNotification,
+    cancelProfile,
+    saveProfile,
+    saveNotifications,
+  } = useUserSettings();
   const me = session?.email ?? '';
   const name = profile?.name || session?.name || 'User';
 
@@ -467,17 +476,18 @@ export function SettingsSection() {
               <div className="text-center py-8 text-sm" style={{ color: 'var(--text-lighter)' }}>Loading profile...</div>
             ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4" style={{ marginBottom: 24 }}>
-              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Full Name</label><input type="text" defaultValue={name} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
-              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Email Address</label><input type="email" defaultValue={me} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
-              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Department</label><input type="text" defaultValue={profile?.unit || ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
-              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Phone Number</label><input type="text" defaultValue={profile?.phone || ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
+              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Full Name</label><input type="text" value={name} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} /></div>
+              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Email Address</label><input type="email" value={me} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} /></div>
+              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Department</label><input type="text" value={profile?.unit || ''} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} /></div>
+              <div><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Phone Number</label><input type="tel" value={userSettings.profile.phone} onChange={(e) => setProfileField('phone', e.target.value)} placeholder={profile?.phone || 'Enter a phone number'} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
             </div>
             )}
-            <div style={{ paddingTop: 16, borderTop: '1px solid var(--surface)', display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button style={{ background: 'var(--secondary-light)', color: 'var(--primary)', border: '1.5px solid var(--secondary)', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, cursor: 'pointer', fontWeight: 600 }}>Cancel</button>
-              <button style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', display: 'flex', alignItems: 'center', gap: 6 }}
+            <div style={{ paddingTop: 16, borderTop: '1px solid var(--surface)', display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center' }}>
+              {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+              <button onClick={cancelProfile} disabled={savingProfile} style={{ background: 'var(--secondary-light)', color: 'var(--primary)', border: '1.5px solid var(--secondary)', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, cursor: 'pointer', fontWeight: 600 }}>Cancel</button>
+              <button onClick={() => void saveProfile()} disabled={savingProfile || settingsLoading} style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', display: 'flex', alignItems: 'center', gap: 6, opacity: savingProfile || settingsLoading ? 0.6 : 1 }}
                 onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-1px)'; e.currentTarget.style.boxShadow = '0 6px 20px rgba(35, 96, 138,0.4)' }}
-                onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = '0 4px 14px rgba(35, 96, 138,0.3)' }}><Save size={14} /> Save Changes</button>
+                onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = '0 4px 14px rgba(35, 96, 138,0.3)' }}><Save size={14} /> {savingProfile ? 'Saving...' : 'Save Changes'}</button>
             </div>
           </div>
         ) : settingsTab === 'Appearance' ? (
@@ -491,12 +501,19 @@ export function SettingsSection() {
                   <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--accent)' }}>{label}</div>
                   <div style={{ fontSize: 12, color: 'var(--text-lighter)', marginTop: 2 }}>{desc}</div>
                 </div>
-                <button onClick={() => setNotifPrefs(prev => ({ ...prev, [key]: !prev[key] }))}
-                  style={{ width: 44, height: 24, borderRadius: 12, border: 'none', cursor: 'pointer', position: 'relative', transition: 'all 0.2s', background: notifPrefs[key] ? 'var(--primary)' : 'var(--surface-hover)' }}>
-                  <div style={{ width: 18, height: 18, borderRadius: '50%', background: '#fff', position: 'absolute', top: 3, transition: 'all 0.2s', left: notifPrefs[key] ? 24 : 3, boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
+                <button onClick={() => setNotification(key, !userSettings.notifications[key])}
+                  style={{ width: 44, height: 24, borderRadius: 12, border: 'none', cursor: 'pointer', position: 'relative', transition: 'all 0.2s', background: userSettings.notifications[key] ? 'var(--primary)' : 'var(--surface-hover)' }}>
+                  <div style={{ width: 18, height: 18, borderRadius: '50%', background: '#fff', position: 'absolute', top: 3, transition: 'all 0.2s', left: userSettings.notifications[key] ? 24 : 3, boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
                 </button>
               </div>
             ))}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10, paddingTop: 18 }}>
+              {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+              <button onClick={() => void saveNotifications()} disabled={savingNotifications || settingsLoading}
+                style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', opacity: savingNotifications || settingsLoading ? 0.6 : 1 }}>
+                {savingNotifications ? 'Saving...' : 'Save Preferences'}
+              </button>
+            </div>
           </div>
         ) : (
           <div style={{ padding: '24px 22px' }}>

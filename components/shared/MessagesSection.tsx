@@ -4,7 +4,6 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import type { ReactNode } from 'react';
-import type { RealtimeChannel } from '@supabase/supabase-js';
 import Link from 'next/link';
 import {
   MessageSquare, Send, Plus, Search, UserCheck, UserX, Ban, RotateCcw, Clock,
@@ -12,13 +11,13 @@ import {
   FileSpreadsheet, File, Download, Loader2, Image as ImageIcon, Share2, LogOut,
   Ellipsis, Pencil, X, CheckCheck, ArrowLeft,
 } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
-import type { Database } from '@/utils/supabase/types';
-import { uniqueChannelName } from '@/lib/supabase/hooks';
+import { getSocket, sendTyping, useRealtime } from '@/lib/realtime/client';
 import { useSession } from './session';
 import { usePresence } from './PresenceProvider';
 import { useUniversityPeople, useUniversityRaw } from './useUniversityPeople';
 import { apiFetch, type AcademicTermRecord } from './api';
+import { academicYearLabel } from './terms';
+import ConfirmDialog from '@/components/shared/ConfirmDialog';
 import { toast } from 'sonner';
 
 type ConvStatus = 'pending' | 'active' | 'blocked';
@@ -48,6 +47,42 @@ interface ConvInfo {
   hiddenAt?: number;
   other: { email: string; name: string; initials: string };
   members: { email: string; name: string; initials: string }[];
+}
+
+/** Shape conversations returned by GET /api/conversations into ConvInfo rows. */
+function enrichConversations(rows: Array<Record<string, unknown>>, me: string): ConvInfo[] {
+  return rows
+    .map((conv) => {
+      const meta = (conv.participant_meta as Array<{ email: string; name: string; initials: string }>) || [];
+      const participants = (conv.participant_ids as string[]) || [];
+      const groupEntry = meta.find((m) => m.email === GROUP_META_EMAIL);
+      const isGroup = participants.length > 2 || !!groupEntry;
+      const members = meta.filter((m) => m.email && m.email !== GROUP_META_EMAIL);
+      const otherEmail = participants.find((p) => p !== me) || '';
+      const other = meta.find((m) => m.email === otherEmail) || {
+        email: otherEmail,
+        name: otherEmail.split('@')[0],
+        initials: otherEmail.slice(0, 2).toUpperCase(),
+      };
+      const groupIdx = meta.findIndex((m) => m.email === GROUP_META_EMAIL);
+      const creatorEmail = isGroup ? (groupIdx >= 0 ? (meta[groupIdx + 1]?.email ?? '') : '') : '';
+      return {
+        id: conv.id as string,
+        status: ((conv.status as ConvStatus) || 'active') as ConvStatus,
+        requestedBy: (conv.requested_by as string) || '',
+        blockedBy: (conv.blocked_by as string) || '',
+        lastMessageAt: (conv.last_message_at as number) || 0,
+        preview: (conv.preview as string) ?? '',
+        unread: ((conv.unread_map ?? {}) as Record<string, number>)[me] ?? 0,
+        hiddenAt: ((conv.hidden_map ?? {}) as Record<string, number>)[me],
+        isGroup,
+        groupName: groupEntry?.name || (isGroup ? `Group (${participants.length})` : ''),
+        creatorEmail,
+        other,
+        members,
+      };
+    })
+    .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
 }
 
 interface ChatAttachment {
@@ -116,7 +151,33 @@ interface ChatMessage {
 
 const ATTACH_ACCEPT = 'image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.txt,.csv,.zip';
 
-type ChatMessageRow = Database['public']['Tables']['chat_messages']['Row'];
+const MESSAGE_PAGE = 20;
+
+type ChatMessageRow = Record<string, unknown> & {
+  id: string;
+  conversation_id: string;
+  sender_email: string;
+  sender_name: string;
+  content: string;
+  attachments?: unknown;
+  is_read?: boolean;
+  created_at: number;
+  edited_at?: number | string | null;
+  is_deleted?: boolean;
+};
+
+// Realtime payload shapes emitted by the conversation routes.
+type MessageNewPayload = { message: ChatMessageRow };
+type MessageUpdatedPayload = { message: ChatMessageRow; conversation_id: string };
+type MessageDeletedPayload = { id: string; conversation_id: string };
+type MessageReadPayload = {
+  conversation_id: string;
+  reader_email: string;
+  reader_name: string;
+  read_at: number;
+  message_ids: string[];
+};
+type TypingPayload = { conversationId: string; email: string; name?: string; typing?: boolean };
 
 function toChatMessage(m: ChatMessageRow): ChatMessage {
   const row = m as unknown as RawAttachment;
@@ -183,17 +244,26 @@ function MessageAttachments({ convId, attachments, mine }: { convId: string; att
         const isImage = a.mime.startsWith('image/');
         if (isImage) {
           return (
-            <div key={a.path}>
+            <div
+              key={a.path}
+              className="p-1 rounded-[16px] overflow-hidden transition-transform duration-200 hover:scale-[1.015]"
+              style={{
+                background: mine ? 'rgba(255, 255, 255, 0.16)' : 'var(--glass-bg)',
+                border: mine ? '1px solid rgba(255, 255, 255, 0.28)' : '1px solid var(--glass-border)',
+                backdropFilter: 'blur(12px)',
+                boxShadow: '0 4px 16px rgba(15, 23, 42, 0.10)',
+              }}
+            >
               {entry?.url ? (
-                <a href={entry.downloadUrl} target="_blank" rel="noreferrer" title={a.name}>
+                <a href={entry.downloadUrl} target="_blank" rel="noreferrer" title={a.name} className="block overflow-hidden rounded-[12px]">
                   <img
                     src={entry.url}
                     alt={a.name}
-                    style={{ maxWidth: '100%', maxHeight: 220, borderRadius: 'var(--radius-sm)', display: 'block', objectFit: 'cover', border: '1px solid rgba(255,255,255,0.2)' }}
+                    style={{ maxWidth: '100%', maxHeight: 230, borderRadius: 12, display: 'block', objectFit: 'cover' }}
                   />
                 </a>
               ) : (
-                <div className="flex items-center gap-2" style={{ fontSize: 11, opacity: 0.75 }}>
+                <div className="flex items-center gap-2 px-3 py-2" style={{ fontSize: 11, opacity: 0.78 }}>
                   {error ? 'Attachment unavailable' : <><Loader2 size={13} className="animate-spin" /> Loading…</>}
                 </div>
               )}
@@ -206,8 +276,12 @@ function MessageAttachments({ convId, attachments, mine }: { convId: string; att
             href={entry?.downloadUrl}
             target="_blank"
             rel="noreferrer"
-            className="flex items-center gap-2 px-2.5 py-2 no-underline"
-            style={{ borderRadius: 'var(--radius-sm)', background: mine ? 'rgba(255,255,255,0.16)' : 'var(--surface-soft)', color: mine ? '#fff' : 'var(--text)' }}
+            className="flex items-center gap-2.5 px-3 py-2 no-underline rounded-[14px] transition-opacity hover:opacity-90"
+            style={{
+              background: mine ? 'rgba(255, 255, 255, 0.18)' : 'var(--surface-soft)',
+              border: mine ? '1px solid rgba(255, 255, 255, 0.24)' : '1px solid var(--glass-border)',
+              color: mine ? '#fff' : 'var(--text)',
+            }}
           >
             {fileIcon(a.mime, a.name)}
             <span className="min-w-0 flex-1">
@@ -347,7 +421,6 @@ function renderMentionedContent(content: string, opts: MentionRenderOpts): React
 }
 
 export default function MessagesSection() {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const me = session?.email ?? '';
 
@@ -376,7 +449,6 @@ export default function MessagesSection() {
   const endRef = useRef<HTMLDivElement>(null);
   const msgScrollRef = useRef<HTMLDivElement>(null);
   const [isTyping, setIsTyping] = useState(false);
-  const typingChanRef = useRef<RealtimeChannel | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTypingSentRef = useRef(0);
   const draftInputRef = useRef<HTMLTextAreaElement>(null);
@@ -389,12 +461,11 @@ export default function MessagesSection() {
   type MentionProfile = { kind: 'member'; email: string; name: string; initials: string } | { kind: 'group' };
   const [selectedMentionUser, setSelectedMentionUser] = useState<MentionProfile | null>(null);
   const isProfileModalOpen = selectedMentionUser !== null;
-  type ConfirmState = { kind: 'hide'; conv: ConvInfo } | { kind: 'leave' } | { kind: 'deleteMsg'; messageId: string };
+  type ConfirmState = { kind: 'hide'; conv: ConvInfo } | { kind: 'leave' } | { kind: 'deleteMsg'; messageId: string } | { kind: 'deleteGroup' };
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const [sendPulse, setSendPulse] = useState(0);
   const [readMap, setReadMap] = useState<Record<string, { email: string; readAt: number }[]>>({});
   const [readOpenFor, setReadOpenFor] = useState<string | null>(null);
-  const MESSAGE_PAGE = 20;
   const [prevSelectedId, setPrevSelectedId] = useState<string | null>(selectedId);
   if (prevSelectedId !== selectedId) {
     setPrevSelectedId(selectedId);
@@ -420,7 +491,7 @@ export default function MessagesSection() {
       .then((rows) => {
         if (cancelled) return;
         const map: Record<string, string> = {};
-        for (const t of rows) map[t.termId] = `Academic Year ${t.academicYear}`;
+        for (const t of rows) map[t.termId] = `Academic Year ${academicYearLabel(t.academicYear)}`;
         setTermMap(map);
       })
       .catch(() => {});
@@ -429,50 +500,46 @@ export default function MessagesSection() {
 
   useEffect(() => {
     if (!me) return;
+    let cancelled = false;
     const load = async () => {
-      const { data, error } = await supabase
-        .from('conversations')
-        .select('*')
-        .contains('participant_ids', [me])
-        .order('last_message_at', { ascending: false });
-      if (error) { console.error(error); setConversations([]); return; }
-      const enriched: ConvInfo[] = (data ?? []).map((conv) => {
-        const meta = (conv.participant_meta as Array<{ email: string; name: string; initials: string }>) || [];
-        const participants = (conv.participant_ids as string[]) || [];
-        const groupEntry = meta.find((m) => m.email === GROUP_META_EMAIL);
-        const isGroup = participants.length > 2 || !!groupEntry;
-        const members = meta.filter((m) => m.email && m.email !== GROUP_META_EMAIL);
-        const otherEmail = participants.find((p) => p !== me) || '';
-        const other = meta.find((m) => m.email === otherEmail) || { email: otherEmail, name: otherEmail, initials: otherEmail.slice(0, 2).toUpperCase() };
-        const groupIdx = meta.findIndex((m) => m.email === GROUP_META_EMAIL);
-        const creatorEmail = isGroup
-          ? (groupIdx >= 0 ? (meta[groupIdx + 1]?.email ?? '') : '')
-          : '';
-        return {
-          id: conv.id,
-          status: (conv.status as ConvStatus) || 'active',
-          requestedBy: conv.requested_by || '',
-          blockedBy: conv.blocked_by || '',
-          lastMessageAt: conv.last_message_at || 0,
-          preview: conv?.preview ?? '',
-          unread: ((conv.unread_map ?? {}) as Record<string, number>)[me] ?? 0,
-          hiddenAt: ((conv.hidden_map ?? {}) as Record<string, number>)[me],
-          isGroup,
-          groupName: groupEntry?.name || (isGroup ? `Group (${participants.length})` : ''),
-          creatorEmail,
-          other,
-          members,
-        };
-      });
-      setConversations(enriched);
+      try {
+        const res = await fetch('/api/conversations', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as Array<Record<string, unknown>>;
+        if (cancelled) return;
+        setConversations(enrichConversations(data, me));
+      } catch (error) {
+        console.error(error);
+        if (!cancelled) setConversations([]);
+      }
     };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName('public:conversations'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => load())
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase, me]);
+    void load();
+    return () => { cancelled = true; };
+  }, [me]);
+
+  const conversationsRefreshRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    conversationsRefreshRef.current = () => {
+      if (!me) return;
+      fetch('/api/conversations', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+        .then((data: Array<Record<string, unknown>>) => setConversations(enrichConversations(data, me)))
+        .catch(() => {});
+    };
+  }, [me]);
+  const refreshConversations = useCallback(() => conversationsRefreshRef.current(), []);
+
+  useRealtime('conversation:new', refreshConversations);
+  useRealtime('conversation:updated', refreshConversations);
+  useRealtime('conversation:deleted', refreshConversations);
+  useRealtime('message:new', refreshConversations);
+  useRealtime('message:read', refreshConversations);
+  useEffect(() => {
+    const socket = getSocket();
+    const onConnect = () => conversationsRefreshRef.current();
+    socket.on('connect', onConnect);
+    return () => { socket.off('connect', onConnect); };
+  }, []);
 
   useEffect(() => {
     const conv = new URLSearchParams(window.location.search).get('conv');
@@ -484,68 +551,93 @@ export default function MessagesSection() {
     return () => clearTimeout(t);
   }, []);
 
+  // Newest page of the open conversation (oldest-first), plus read receipts.
   useEffect(() => {
     if (!selectedId) return;
-    const load = async () => {
-      const { data, error } = await supabase
-        .from('chat_messages')
-        .select('*')
-        .eq('conversation_id', selectedId)
-        .order('created_at', { ascending: false })
-        .limit(MESSAGE_PAGE);
-      if (error) setMessages([]);
-      else { setMessages((data ?? []).map(toChatMessage).reverse()); setHasMoreMsgs((data?.length ?? 0) === MESSAGE_PAGE); }
-    };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName(`chat-room:${selectedId}`))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_messages', filter: `conversation_id=eq.${selectedId}` }, (payload) => {
-        setMessages((prev) => {
-          if (!prev) return prev;
-          if (payload.eventType === 'INSERT') {
-            const m = toChatMessage(payload.new as ChatMessageRow);
-            const existing = prev.find((x) => x.id === m.id);
-            if (existing) {
-              return prev.map((x) => (x.id === m.id ? { ...x, ...m, pending: false } : x));
-            }
-            if (m.sender_email !== me) {
-              markMessagesRead();
-            }
-            return [...prev, m];
-          }
-          if (payload.eventType === 'DELETE') return prev.filter((m) => m.id !== (payload.old as ChatMessageRow).id);
-          const updated = toChatMessage(payload.new as ChatMessageRow);
-          return prev.map((m) =>
-            m.id === updated.id
-              ? { ...m, ...updated, attachments: updated.attachments ?? m.attachments }
-              : m
-          );
-        });
+    let cancelled = false;
+    fetch(`/api/conversations/${selectedId}/messages?limit=${MESSAGE_PAGE}`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((rows: ChatMessageRow[]) => {
+        if (cancelled) return;
+        setMessages(rows.map(toChatMessage));
+        setHasMoreMsgs(rows.length === MESSAGE_PAGE);
       })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'message_reads', filter: `conversation_id=eq.${selectedId}` }, (payload) => {
-        const nr = payload.new as { message_id: string; reader_email: string; read_at: number };
-        if (!nr?.message_id || !nr.reader_email) return;
-        setReadMap((prev) => {
-          const list = [...(prev[nr.message_id] ?? []).filter((r) => r.email !== nr.reader_email), { email: nr.reader_email, readAt: nr.read_at }];
-          return { ...prev, [nr.message_id]: list };
-        });
-        setMessages((prev) => prev?.map((m) => (m.id === nr.message_id ? { ...m, is_read: true } : m)) ?? prev);
-      })
-      .subscribe();
-    fetch(`/api/conversations/${selectedId}/messages/reads`)
+      .catch(() => { if (!cancelled) setMessages([]); });
+    fetch(`/api/conversations/${selectedId}/messages/reads`, { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : []))
       .then((rows: { message_id: string; reader_email: string; read_at: number }[]) => {
+        if (cancelled) return;
         const map: Record<string, { email: string; readAt: number }[]> = {};
-        for (const r of rows) {
-          (map[r.message_id] ??= []).push({ email: r.reader_email, readAt: r.read_at });
-        }
+        for (const r of rows) (map[r.message_id] ??= []).push({ email: r.reader_email, readAt: r.read_at });
         setReadMap(map);
       })
       .catch(() => {});
-    return () => {
-      supabase.removeChannel(ch);
-    };
-  }, [supabase, selectedId, me, markMessagesRead]);
+    return () => { cancelled = true; };
+  }, [selectedId]);
+
+  // Live deltas for the conversation on screen.
+  useRealtime<MessageNewPayload>('message:new', (payload) => {
+    const msg = payload?.message;
+    if (!msg || msg.conversation_id !== selectedId) return;
+    const m = toChatMessage(msg);
+    if (m.sender_email !== me) markMessagesRead();
+    setMessages((prev) => {
+      if (!prev) return prev;
+      if (prev.some((x) => x.id === m.id)) {
+        return prev.map((x) => (x.id === m.id ? { ...x, ...m, pending: false } : x));
+      }
+      return [...prev, m];
+    });
+  });
+
+  useRealtime<MessageUpdatedPayload>('message:updated', (payload) => {
+    const msg = payload?.message;
+    if (!msg || msg.conversation_id !== selectedId) return;
+    const updated = toChatMessage(msg);
+    setMessages(
+      (prev) =>
+        prev?.map((m) =>
+          m.id === updated.id ? { ...m, ...updated, attachments: updated.attachments ?? m.attachments } : m
+        ) ?? prev
+    );
+  });
+
+  useRealtime<MessageDeletedPayload>('message:deleted', (payload) => {
+    if (!payload?.id || payload.conversation_id !== selectedId) return;
+    setMessages((prev) => prev?.filter((m) => m.id !== payload.id) ?? prev);
+  });
+
+  useRealtime<MessageReadPayload>('message:read', (payload) => {
+    if (!payload?.conversation_id || payload.conversation_id !== selectedId) return;
+    const ids = payload.message_ids ?? [];
+    if (ids.length === 0) return;
+    setReadMap((prev) => {
+      const next = { ...prev };
+      for (const mid of ids) {
+        next[mid] = [
+          ...(next[mid] ?? []).filter((r) => r.email !== payload.reader_email),
+          { email: payload.reader_email, readAt: payload.read_at },
+        ];
+      }
+      return next;
+    });
+    setMessages((prev) => prev?.map((m) => (ids.includes(m.id) ? { ...m, is_read: true } : m)) ?? prev);
+  });
+
+  useRealtime<TypingPayload>('typing', (payload) => {
+    if (!payload || payload.conversationId !== selectedId || payload.email === me) return;
+    if (payload.typing === false) {
+      setIsTyping(false);
+      if (typingTimerRef.current) {
+        clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
+      return;
+    }
+    setIsTyping(true);
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = setTimeout(() => setIsTyping(false), 2500);
+  });
 
   useEffect(() => {
     if (!selectedId || !me) return;
@@ -576,59 +668,33 @@ export default function MessagesSection() {
       clearTimeout(typingTimerRef.current);
       typingTimerRef.current = null;
     }
-    if (!selectedId || !me) return;
-    const ch = supabase
-      .channel(`typing:conv:${selectedId}`, { config: { broadcast: { self: false } } })
-      .on('broadcast', { event: 'typing' }, ({ payload }) => {
-        if (!payload || payload.sender === me) return;
-        setIsTyping(true);
-        if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-        typingTimerRef.current = setTimeout(() => setIsTyping(false), 2500);
-      })
-      .subscribe();
-    typingChanRef.current = ch;
-    return () => {
-      supabase.removeChannel(ch);
-      typingChanRef.current = null;
-      if (typingTimerRef.current) {
-        clearTimeout(typingTimerRef.current);
-        typingTimerRef.current = null;
-      }
-    };
-  }, [supabase, selectedId, me]);
+  }, [selectedId]);
 
   const broadcastTyping = useCallback(() => {
-    const ch = typingChanRef.current;
-    if (!ch || ch.state !== 'joined' || !me) return;
+    if (!selectedId || !me) return;
     const now = Date.now();
     if (now - lastTypingSentRef.current < 900) return;
     lastTypingSentRef.current = now;
-    ch.send({ type: 'broadcast', event: 'typing', payload: { sender: me } }).catch(() => {});
-  }, [me]);
+    sendTyping(selectedId, true);
+  }, [selectedId, me]);
 
   const conversationsRef = useRef(conversations);
   useEffect(() => {
     conversationsRef.current = conversations;
   }, [conversations]);
 
-  useEffect(() => {
-    if (!me) return;
-    const ch = supabase
-      .channel(uniqueChannelName('public:chat_messages:incoming'))
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter: `sender_email=neq.${me}` }, async (payload) => {
-        const row = payload.new as ChatMessageRow;
-        const conv = (conversationsRef.current ?? []).find((c) => c.id === row.conversation_id);
-        if (!conv?.hiddenAt) return;
-        fetch(`/api/conversations/${row.conversation_id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'unhide' }),
-        }).catch(() => {});
-        setConversations((prev) => prev?.map((c) => (c.id === row.conversation_id ? { ...c, hiddenAt: undefined } : c)) ?? prev);
-      })
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase, me]);
+  useRealtime<MessageNewPayload>('message:new', (payload) => {
+    const row = payload?.message;
+    if (!row || row.sender_email === me) return;
+    const conv = (conversationsRef.current ?? []).find((c) => c.id === row.conversation_id);
+    if (!conv?.hiddenAt) return;
+    fetch(`/api/conversations/${row.conversation_id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'unhide' }),
+    }).catch(() => {});
+    setConversations((prev) => prev?.map((c) => (c.id === row.conversation_id ? { ...c, hiddenAt: undefined } : c)) ?? prev);
+  });
 
   const loadOlder = useCallback(async () => {
     if (!selectedId || loadingOlder || !hasMoreMsgs || !messages || messages.length === 0) return;
@@ -637,15 +703,13 @@ export default function MessagesSection() {
     const prevScrollTop = container?.scrollTop ?? 0;
     setLoadingOlder(true);
     const oldest = messages[0];
-    const { data, error } = await supabase
-      .from('chat_messages')
-      .select('*')
-      .eq('conversation_id', selectedId)
-      .lt('created_at', oldest.created_at)
-      .order('created_at', { ascending: false })
-      .limit(MESSAGE_PAGE);
-    if (!error && data) {
-      const batch: ChatMessage[] = (data ?? []).map(toChatMessage).reverse();
+    const res = await fetch(
+      `/api/conversations/${selectedId}/messages?before=${oldest.created_at}&limit=${MESSAGE_PAGE}`,
+      { cache: 'no-store' }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as ChatMessageRow[];
+      const batch: ChatMessage[] = data.map(toChatMessage);
       setMessages((prev) => {
         const existing = new Set((prev ?? []).map((m) => m.id));
         return [...batch.filter((m) => !existing.has(m.id)), ...(prev ?? [])];
@@ -657,7 +721,7 @@ export default function MessagesSection() {
       });
     }
     setLoadingOlder(false);
-  }, [selectedId, loadingOlder, hasMoreMsgs, messages, supabase]);
+  }, [selectedId, loadingOlder, hasMoreMsgs, messages]);
 
   const handleMsgScroll = useCallback(() => {
     const el = msgScrollRef.current;
@@ -964,8 +1028,10 @@ export default function MessagesSection() {
   };
 
   const deleteGroup = async () => {
-    if (!selectedId) return;
-    if (!window.confirm('Delete this group chat for everyone? This cannot be undone.')) return;
+    if (!selectedId) {
+      setConfirmState(null);
+      return;
+    }
     try {
       const res = await fetch(`/api/conversations/${selectedId}`, { method: 'DELETE' });
       if (!res.ok) throw new Error((await res.json().catch(() => ({ message: 'Could not delete group' }))).message);
@@ -974,6 +1040,8 @@ export default function MessagesSection() {
       setShowManage(false);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not delete group');
+    } finally {
+      setConfirmState(null);
     }
   };
 
@@ -1558,17 +1626,27 @@ export default function MessagesSection() {
                         </div>
                       )}
                       <div
-                        className="px-4 py-2.5"
+                        className="px-4 py-2.5 transition-all duration-150"
                         style={{
-                          borderRadius: mine ? 'var(--radius-md) 0 var(--radius-md) var(--radius-md)' : '0 var(--radius-md) var(--radius-md) var(--radius-md)',
-                          background: mine ? 'linear-gradient(var(--primary), var(--primary-dark))' : 'var(--divider)',
-                          color: mine ? '#fff' : 'var(--text)',
-                          fontSize: 13.5,
-                          lineHeight: 1.5,
+                          borderRadius: mine ? '22px 22px 6px 22px' : '22px 22px 22px 6px',
+                          background: mine
+                            ? 'linear-gradient(135deg, rgba(14, 116, 234, 0.92) 0%, rgba(32, 148, 246, 0.88) 55%, rgba(56, 189, 248, 0.90) 100%)'
+                            : 'var(--glass-bg)',
+                          backdropFilter: 'saturate(210%) blur(22px)',
+                          WebkitBackdropFilter: 'saturate(210%) blur(22px)',
+                          border: mine
+                            ? '1px solid rgba(255, 255, 255, 0.34)'
+                            : '1px solid var(--glass-border)',
+                          boxShadow: mine
+                            ? '0 8px 24px rgba(14, 116, 234, 0.28), inset 0 1.5px 0 rgba(255, 255, 255, 0.48)'
+                            : 'var(--shadow-sm)',
+                          color: mine ? '#ffffff' : 'var(--text)',
+                          fontSize: 14,
+                          lineHeight: 1.55,
                         }}
                       >
                         {m.isDeleted ? (
-                          <div className="italic" style={{ opacity: 0.6, fontSize: 12.5 }}>
+                          <div className="italic" style={{ opacity: 0.65, fontSize: 13 }}>
                             This message was deleted
                           </div>
                         ) : isEditing ? (
@@ -1615,65 +1693,97 @@ export default function MessagesSection() {
                         ) : (
                           <>
                             {showSender && (
-                              <div className="text-[10.5px] font-semibold mb-0.5" style={{ color: 'var(--primary)' }}>{m.sender_name || m.sender_email}</div>
-                            )}
-                            {m.content && (
-                              <div style={{ whiteSpace: 'pre-wrap' }}>
-                                {renderMentionedContent(m.content, {
-                                  regex: mentionRegex,
-                                  onMention: handleMentionClick,
-                                })}
+                              <div className="text-[11px] font-semibold mb-1" style={{ color: 'var(--primary)' }}>
+                                {m.sender_name || m.sender_email}
                               </div>
                             )}
-                            {m.attachments && m.attachments.length > 0 && (
-                              <MessageAttachments
-                                key={m.attachments.map((a) => (isSharedPost(a) ? `post:${a.post.id}` : a.path)).join('|')}
-                                convId={selectedId ?? ''}
-                                attachments={m.attachments}
-                                mine={mine}
-                              />
+                            {m.attachments && m.attachments.length > 0 ? (
+                              <>
+                                {m.content && (
+                                  <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                                    {renderMentionedContent(m.content, {
+                                      regex: mentionRegex,
+                                      onMention: handleMentionClick,
+                                    })}
+                                  </div>
+                                )}
+                                <MessageAttachments
+                                  key={m.attachments.map((a) => (isSharedPost(a) ? `post:${a.post.id}` : a.path)).join('|')}
+                                  convId={selectedId ?? ''}
+                                  attachments={m.attachments}
+                                  mine={mine}
+                                />
+                              </>
+                            ) : (
+                              <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-0.5">
+                                {m.content && (
+                                  <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                                    {renderMentionedContent(m.content, {
+                                      regex: mentionRegex,
+                                      onMention: handleMentionClick,
+                                    })}
+                                  </div>
+                                )}
+                                <span
+                                  className="text-[10.5px] inline-flex items-center gap-1 ml-auto shrink-0 select-none"
+                                  style={{ opacity: mine ? 0.85 : 0.65 }}
+                                >
+                                  <span>{timeLabel(m.created_at)}</span>
+                                  {m.editedAt && <span className="italic">(edited)</span>}
+                                  {mine && !m.isDeleted && !selected.isGroup && (
+                                    m.pending ? (
+                                      <Clock size={11} />
+                                    ) : m.is_read ? (
+                                      <CheckCheck size={12} style={{ color: '#e0f2fe' }} />
+                                    ) : (
+                                      <Check size={12} />
+                                    )
+                                  )}
+                                </span>
+                              </div>
                             )}
                           </>
                         )}
-                        <div className="text-[10px] mt-1 flex items-center gap-1.5" style={{ opacity: 0.7 }}>
-                          <span>{timeLabel(m.created_at)}</span>
-                          {m.editedAt && <span className="italic">(edited)</span>}
-                          {mine && !m.isDeleted && !isEditing && (
-                            selected.isGroup ? (
-                              <span className="relative inline-flex">
-                                <button
-                                  onClick={() => setReadOpenFor(readOpenFor === m.id ? null : m.id)}
-                                  className="inline-flex items-center cursor-pointer border-none bg-transparent p-0"
-                                  title="Read by members"
-                                >
-                                  {m.pending ? (
-                                    <Clock size={11} />
-                                  ) : (readMap[m.id] ?? []).length > 0 ? (
-                                    <CheckCheck size={11} style={{ color: '#9ecbe4' }} />
-                                  ) : (
-                                    <Check size={11} />
-                                  )}
-                                </button>
-                                {readOpenFor === m.id && (
-                                  <motion.div
-                                    initial={{ opacity: 0, scale: 0.9, y: 6 }}
-                                    animate={{ opacity: 1, scale: 1, y: 0 }}
-                                    exit={{ opacity: 0, scale: 0.95, y: 4 }}
-                                    transition={{ type: 'spring', stiffness: 400, damping: 28 }}
-                                    className="absolute bottom-full right-0 mb-1.5 z-40 w-60 rounded-xl bg-base-100 shadow-xl border p-3"
-                                    style={{ borderColor: 'var(--surface-border)' }}
-                                    onClick={(e) => e.stopPropagation()}
+                        {(m.isDeleted || isEditing || (m.attachments && m.attachments.length > 0) || (mine && selected.isGroup)) && (
+                          <div className="text-[10.5px] mt-1 flex items-center justify-end gap-1.5" style={{ opacity: mine ? 0.85 : 0.65 }}>
+                            <span>{timeLabel(m.created_at)}</span>
+                            {m.editedAt && <span className="italic">(edited)</span>}
+                            {mine && !m.isDeleted && !isEditing && (
+                              selected.isGroup ? (
+                                <span className="relative inline-flex">
+                                  <button
+                                    onClick={() => setReadOpenFor(readOpenFor === m.id ? null : m.id)}
+                                    className="inline-flex items-center cursor-pointer border-none bg-transparent p-0"
+                                    title="Read by members"
                                   >
-                                    {(() => {
-                                      const readers = (readMap[m.id] ?? []).filter((r) => r.email !== me);
-                                      return (
-                                        <>
-                                          <div className="text-xs font-bold mb-2" style={{ color: 'var(--accent)' }}>
-                                            {readers.length > 0
-                                              ? `Read by ${readers.length} ${readers.length === 1 ? 'member' : 'members'}`
-                                              : 'Not read by anyone yet'}
-                                          </div>
-                                          {readers.map((r) => {
+                                    {m.pending ? (
+                                      <Clock size={11} />
+                                    ) : (readMap[m.id] ?? []).length > 0 ? (
+                                      <CheckCheck size={12} style={{ color: '#e0f2fe' }} />
+                                    ) : (
+                                      <Check size={12} />
+                                    )}
+                                  </button>
+                                  {readOpenFor === m.id && (
+                                    <motion.div
+                                      initial={{ opacity: 0, scale: 0.9, y: 6 }}
+                                      animate={{ opacity: 1, scale: 1, y: 0 }}
+                                      exit={{ opacity: 0, scale: 0.95, y: 4 }}
+                                      transition={{ type: 'spring', stiffness: 400, damping: 28 }}
+                                      className="absolute bottom-full right-0 mb-1.5 z-40 w-60 rounded-xl bg-base-100 shadow-xl border p-3"
+                                      style={{ borderColor: 'var(--surface-border)' }}
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      {(() => {
+                                        const readers = (readMap[m.id] ?? []).filter((r) => r.email !== me);
+                                        return (
+                                          <>
+                                            <div className="text-xs font-bold mb-2" style={{ color: 'var(--accent)' }}>
+                                              {readers.length > 0
+                                                ? `Read by ${readers.length} ${readers.length === 1 ? 'member' : 'members'}`
+                                                : 'Not read by anyone yet'}
+                                            </div>
+                                            {readers.map((r) => {
                                             const member = selected.members.find((mm) => mm.email === r.email);
                                             return (
                                               <div key={r.email} className="flex items-center gap-2 mb-1.5 last:mb-0">
@@ -1702,14 +1812,15 @@ export default function MessagesSection() {
                                 {m.pending ? (
                                   <Clock size={11} />
                                 ) : m.is_read ? (
-                                  <CheckCheck size={11} style={{ color: '#9ecbe4' }} />
+                                  <CheckCheck size={12} style={{ color: '#e0f2fe' }} />
                                 ) : (
-                                  <Check size={11} />
+                                  <Check size={12} />
                                 )}
                               </span>
                             )
                           )}
                         </div>
+                        )}
                       </div>
                     </div>
                   </motion.div>
@@ -1743,25 +1854,67 @@ export default function MessagesSection() {
                 </div>
               )}
               {!composerDisabledReason && pendingFiles.length > 0 && (
-                <div className="flex flex-wrap items-end gap-2 px-3 pt-2.5">
+                <div className="flex flex-wrap items-end gap-2.5 px-3.5 pt-3">
                   {pendingFiles.map((p, i) =>
                     p.preview ? (
-                      <div key={i} className="relative shrink-0" style={{ width: 64, height: 64 }}>
-                        <img src={p.preview} alt={p.file.name} className="w-full h-full object-cover" style={{ borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--surface-border)' }} />
+                      <div
+                        key={i}
+                        className="relative shrink-0 p-1 rounded-[16px]"
+                        style={{
+                          width: 74,
+                          height: 74,
+                          background: 'var(--glass-bg)',
+                          border: '1px solid var(--glass-border)',
+                          boxShadow: 'var(--shadow-sm)',
+                          backdropFilter: 'blur(16px)',
+                        }}
+                      >
+                        <img
+                          src={p.preview}
+                          alt={p.file.name}
+                          className="w-full h-full object-cover rounded-[12px]"
+                        />
                         <button
                           onClick={() => removePendingFile(i)}
-                          className="absolute -top-2 -right-2 flex items-center justify-center cursor-pointer border-none rounded-full"
+                          className="absolute -top-2 -right-2 flex items-center justify-center cursor-pointer rounded-full transition-transform hover:scale-110"
                           title="Remove"
-                          style={{ width: 19, height: 19, background: 'var(--danger)', color: '#fff', fontSize: 10, lineHeight: 1 }}
+                          style={{
+                            width: 22,
+                            height: 22,
+                            background: 'var(--sidebar-drawer-bg)',
+                            border: '1px solid var(--glass-border)',
+                            color: 'var(--error)',
+                            boxShadow: 'var(--shadow-sm)',
+                            fontSize: 11,
+                            fontWeight: 700,
+                            lineHeight: 1,
+                          }}
                         >
                           ✕
                         </button>
                       </div>
                     ) : (
-                      <div key={i} className="flex items-center gap-1.5" style={{ fontSize: 11, fontWeight: 600, padding: '4px 6px 4px 8px', borderRadius: 'var(--radius-sm)', background: 'var(--divider)', border: '1.5px solid var(--surface-border)', color: 'var(--text)' }}>
+                      <div
+                        key={i}
+                        className="flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold"
+                        style={{
+                          background: 'var(--glass-bg)',
+                          border: '1px solid var(--glass-border)',
+                          boxShadow: 'var(--shadow-sm)',
+                          color: 'var(--text)',
+                          backdropFilter: 'blur(14px)',
+                        }}
+                      >
                         {fileIcon(p.file.type, p.file.name)}
                         <span className="max-w-[140px] truncate">{p.file.name}</span>
-                        <button onClick={() => removePendingFile(i)} className="cursor-pointer border-none bg-transparent" style={{ color: 'var(--text-light)', fontSize: 12 }} title="Remove">✕</button>
+                        <button
+                          onClick={() => removePendingFile(i)}
+                          className="cursor-pointer border-none bg-transparent"
+                          style={{ color: 'var(--text-light)', fontSize: 12 }}
+                          title="Remove"
+                        >
+                          ✕
+                        </button>
                       </div>
                     )
                   )}
@@ -1773,7 +1926,18 @@ export default function MessagesSection() {
                     {composerDisabledReason}
                   </div>
                 ) : (
-                  <div className="flex-1 flex items-center gap-2" style={{ background: 'var(--divider)', borderRadius: 'var(--radius-md)', padding: '4px 4px 4px 14px', border: '1.5px solid var(--surface-border)' }}>
+                  <div
+                    className="flex-1 flex items-center gap-2 transition-all duration-150 focus-within:border-primary/60"
+                    style={{
+                      background: 'var(--glass-bg)',
+                      backdropFilter: 'saturate(200%) blur(22px)',
+                      WebkitBackdropFilter: 'saturate(200%) blur(22px)',
+                      borderRadius: 24,
+                      padding: '5px 6px 5px 16px',
+                      border: '1px solid var(--glass-border)',
+                      boxShadow: 'var(--shadow-sm)',
+                    }}
+                  >
                     <textarea
                       ref={draftInputRef}
                       value={draft}
@@ -1809,17 +1973,29 @@ export default function MessagesSection() {
                     <button
                       onClick={() => fileInputRef.current?.click()}
                       disabled={sending}
-                      className="flex items-center justify-center cursor-pointer border-none disabled:opacity-40"
+                      className="flex items-center justify-center cursor-pointer disabled:opacity-40 rounded-full transition-colors hover:bg-base-200"
                       title="Attach files"
-                      style={{ width: 30, height: 30, borderRadius: 'var(--radius-sm)', color: 'var(--text-light)', background: 'transparent' }}
+                      style={{
+                        width: 36,
+                        height: 36,
+                        color: 'var(--text-light)',
+                        background: 'var(--surface-soft)',
+                        border: '1px solid var(--glass-border)',
+                      }}
                     >
                       <Paperclip size={15} />
                     </button>
                     <button
                       onClick={handleSend}
                       disabled={(!draft.trim() && pendingFiles.length === 0) || sending}
-                      className="flex items-center justify-center cursor-pointer border-none disabled:opacity-30"
-                      style={{ width: 32, height: 32, borderRadius: 'var(--radius-sm)', color: '#fff', background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
+                      className="flex items-center justify-center cursor-pointer border-none disabled:opacity-35 rounded-full transition-all hover:scale-105"
+                      style={{
+                        width: 36,
+                        height: 36,
+                        color: '#fff',
+                        background: 'linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%)',
+                        boxShadow: '0 4px 14px color-mix(in srgb, var(--primary) 35%, transparent), inset 0 1px 0 rgba(255,255,255,0.35)',
+                      }}
                     >
                       {sending ? <Loader2 size={14} className="animate-spin" /> : (
                         <motion.span
@@ -2180,7 +2356,7 @@ export default function MessagesSection() {
 
             <div style={{ padding: '16px 20px' }}>
               <button
-                onClick={deleteGroup}
+                onClick={() => setConfirmState({ kind: 'deleteGroup' })}
                 className="btn btn-sm gap-1.5 w-full border-none text-white"
                 style={{ background: 'linear-gradient(var(--danger), var(--danger-dark))' }}
               >
@@ -2192,39 +2368,43 @@ export default function MessagesSection() {
       )}
 
       {confirmState && (
-        <dialog className="modal modal-open" onClick={(e) => { if (e.target === e.currentTarget) setConfirmState(null); }}>
-          <div className="modal-box">
-            <h3 className="font-bold text-lg" style={{ color: 'var(--accent)' }}>
-              {confirmState.kind === 'hide' ? 'Delete chat?' : confirmState.kind === 'leave' ? 'Leave group?' : 'Delete message?'}
-            </h3>
-            <p className="py-4 text-sm leading-relaxed" style={{ color: 'var(--text)' }}>
-              {confirmState.kind === 'hide'
-                ? 'Hide this conversation? Messages will remain saved, and the chat will reopen if a new message arrives.'
-                : confirmState.kind === 'leave'
-                  ? `Are you sure you want to leave "${selected?.groupName ?? 'this group'}"? You will no longer see this group chat.`
-                  : 'This message will be deleted for everyone in this chat. This cannot be undone.'}
-            </p>
-            <div className="modal-action">
-              <button className="btn btn-ghost btn-sm" onClick={() => setConfirmState(null)}>
-                Cancel
-              </button>
-              <button
-                className="btn btn-error btn-sm"
-                disabled={confirmState.kind === 'deleteMsg' && deletingMsg}
-                onClick={() => {
-                  if (confirmState.kind === 'hide') void hideConversation(confirmState.conv.id);
-                  else if (confirmState.kind === 'leave') void leaveGroup();
-                  else void deleteMessage();
-                }}
-              >
-                {confirmState.kind === 'hide' ? <><Trash2 size={13} /> Delete</> : confirmState.kind === 'leave' ? <><LogOut size={13} /> Leave Group</> : <>{deletingMsg ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />} {deletingMsg ? 'Deleting…' : 'Delete'}</>}
-              </button>
-            </div>
-          </div>
-          <form method="dialog" className="modal-backdrop" onClick={() => setConfirmState(null)}>
-            <button onClick={() => setConfirmState(null)}>close</button>
-          </form>
-        </dialog>
+        <ConfirmDialog
+          open
+          title={
+            confirmState.kind === 'hide'
+              ? 'Delete chat?'
+              : confirmState.kind === 'leave'
+                ? 'Leave group?'
+                : confirmState.kind === 'deleteGroup'
+                  ? 'Delete group chat?'
+                  : 'Delete message?'
+          }
+          message={
+            confirmState.kind === 'hide'
+              ? 'Hide this conversation? Messages will remain saved, and the chat will reopen if a new message arrives.'
+              : confirmState.kind === 'leave'
+                ? `Are you sure you want to leave "${selected?.groupName ?? 'this group'}"? You will no longer see this group chat.`
+                : confirmState.kind === 'deleteGroup'
+                  ? 'Delete this group chat for everyone? This cannot be undone.'
+                  : 'This message will be deleted for everyone in this chat. This cannot be undone.'
+          }
+          confirmLabel={
+            confirmState.kind === 'leave'
+              ? 'Leave Group'
+              : confirmState.kind === 'deleteMsg' && deletingMsg
+                ? 'Deleting…'
+                : 'Delete'
+          }
+          tone="danger"
+          busyLabel="Deleting…"
+          onConfirm={() => {
+            if (confirmState.kind === 'hide') void hideConversation(confirmState.conv.id);
+            else if (confirmState.kind === 'leave') void leaveGroup();
+            else if (confirmState.kind === 'deleteGroup') void deleteGroup();
+            else void deleteMessage();
+          }}
+          onClose={() => setConfirmState(null)}
+        />
       )}
 
       {isProfileModalOpen && createPortal(

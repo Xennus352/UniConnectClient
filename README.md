@@ -39,14 +39,39 @@ npm run dev                        # http://localhost:3000
 ## Development / production
 
 ```bash
-npm run dev     # dev server (Turbopack) with Socket.IO
+npm run dev     # dev server + background generation worker (both, one command)
+npm run dev:web # dev server only
+npm run worker:doctor # worker configuration self-test
 npm run build   # production build (run `npm run db:up` first)
 npm start       # production server
 npm run lint    # ESLint
 ```
 
 Both `dev` and `start` run `node server.mjs`, which hosts Next.js **and** Socket.IO
-on port 3000. Do not use `next dev`/`next start` directly — sockets would not attach.
+on port 3000. Do not use `next dev`/`next start` directly - sockets would not attach.
+
+`npm run dev` starts **two** processes via `concurrently`: the web server
+(`server.mjs`) and the automatic background generation worker
+(`scripts/generation-worker.ts`). Without `GENERATION_WORKER_MODE` and
+`GENERATION_WORKER_ALLOWED_DBS` in `.env.local`, the worker fails closed and
+the dev command reports it loudly.
+
+## Generation worker (automatic, PHASE_2G118)
+
+Clicking **Generate** in the admin UI validates the scope, then enqueues a
+durable job marked for dispatch; the automatic background worker claims and
+executes it — no manual command is needed. Historical queued jobs without an
+explicit authorization marker are never claimed. See
+[`docs/generation-worker-deployment.md`](docs/generation-worker-deployment.md)
+for the safety model, `.env.local` configuration, production deployment, and
+failure matrix.
+
+## Generation dispatcher (operator CLI)
+
+The operator-only CLI dispatcher remains for diagnostics and recovery. See
+[`docs/generation-dispatcher-deployment.md`](docs/generation-dispatcher-deployment.md)
+for service-manager, environment, health, shutdown, dead-letter, and
+multi-instance instructions.
 
 ## Demo logins
 

@@ -4,26 +4,14 @@ import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, BadgeCheck, Ban, Clapperboard, MessageSquare, Newspaper, Play, RotateCcw, User } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useSupabase } from '@/utils/supabase/client';
-import { uniqueChannelName } from '@/lib/supabase/hooks';
-import type { Activity } from '@/lib/supabase/hooks';
+import { useRealtime } from '@/lib/realtime/client';
+import type { Activity, Conversation, Post } from '@/lib/hooks';
 import { useSession } from './session';
 import FeedPost from './FeedPost';
 import { useUniversityPeople, useUniversityRaw } from './useUniversityPeople';
 import { toast } from 'sonner';
-import type { Database } from '@/utils/supabase/types';
-
-type Post = Database['public']['Tables']['posts']['Row'];
 
 type ConvStatus = 'pending' | 'active' | 'blocked';
-
-interface PersonConvRow {
-  id: string;
-  participant_ids: string[];
-  status: ConvStatus;
-  blocked_by: string | null;
-  requested_by: string | null;
-}
 
 interface PersonDetail {
   rollNo: string;
@@ -36,7 +24,6 @@ interface PersonDetail {
 const EMPTY_DETAIL: PersonDetail = { rollNo: '', major: '', semester: '', unit: '', phone: '' };
 
 export default function PersonProfileSection({ email }: { email: string }) {
-  const supabase = useSupabase();
   const router = useRouter();
   const { user: session } = useSession();
   const me = session?.email ?? '';
@@ -55,45 +42,61 @@ export default function PersonProfileSection({ email }: { email: string }) {
   const isSelf = !!me && !!person && person.email.toLowerCase() === me.toLowerCase();
   const isBlockedByMe = convStatus === 'blocked' && blockedBy === me;
 
-  useEffect(() => {
+  const loadPosts = useCallback(async () => {
     if (!email) return;
-    const load = async () => {
-      const { data, error } = await supabase
-        .from('posts')
-        .select('*')
-        .eq('author_email', email)
-        .eq('status', 'approved')
-        .order('created_at', { ascending: false });
-      if (error) setPosts([]);
-      else setPosts(data ?? []);
-    };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName(`public:posts:author:${email}`))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'posts', filter: `author_email=eq.${email}` }, load)
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase, email]);
+    try {
+      const res = await fetch(`/api/posts?status=approved&author=${encodeURIComponent(email)}&limit=50`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setPosts((await res.json()) as Post[]);
+    } catch {
+      setPosts([]);
+    }
+  }, [email]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial author posts load
+    void loadPosts();
+  }, [loadPosts]);
+
+  useRealtime<Post>('post:new', (row) => {
+    if ((row?.author_email ?? '').toLowerCase() !== email.toLowerCase()) return;
+    void loadPosts();
+  });
+  useRealtime<Post>('post:updated', (row) => {
+    if ((row?.author_email ?? '').toLowerCase() !== email.toLowerCase()) return;
+    void loadPosts();
+  });
+  useRealtime<{ id: string }>('post:deleted', ({ id }) => {
+    setPosts((prev) => prev?.filter((p) => p.id !== id) ?? prev);
+  });
+
+  const loadActivities = useCallback(async () => {
     if (!email) return;
-    const load = async () => {
-      const { data, error } = await supabase
-        .from('activities')
-        .select('*')
-        .eq('author_email', email)
-        .order('created_at', { ascending: false })
-        .limit(30);
-      if (error) setActivities([]);
-      else setActivities(data ?? []);
-    };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName(`public:activities:author:${email}`))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'activities', filter: `author_email=eq.${email}` }, load)
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase, email]);
+    try {
+      const res = await fetch(`/api/activities?author=${encodeURIComponent(email)}&limit=30`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setActivities((await res.json()) as Activity[]);
+    } catch {
+      setActivities([]);
+    }
+  }, [email]);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial author activities load
+    void loadActivities();
+  }, [loadActivities]);
+
+  useRealtime<Activity>('activity:new', (row) => {
+    if ((row?.author_email ?? '').toLowerCase() !== email.toLowerCase()) return;
+    void loadActivities();
+  });
+  useRealtime<Activity>('activity:updated', (row) => {
+    if ((row?.author_email ?? '').toLowerCase() !== email.toLowerCase()) return;
+    void loadActivities();
+  });
+  useRealtime<{ id: string }>('activity:deleted', ({ id }) => {
+    setActivities((prev) => prev?.filter((a) => a.id !== id) ?? prev);
+  });
 
   const loadDetail = useCallback(async () => {
     if (!email || rawLoading) return;
@@ -122,34 +125,59 @@ export default function PersonProfileSection({ email }: { email: string }) {
     loadDetail();
   }, [loadDetail]);
 
-  useEffect(() => {
+  const loadConversation = useCallback(async () => {
     if (!me || !email || me.toLowerCase() === email.toLowerCase()) return;
-    const load = async () => {
-      const { data } = (await supabase
-        .from('conversations')
-        .select('*')
-        .contains('participant_ids', [me])
-        .order('last_message_at', { ascending: false })) as unknown as { data: PersonConvRow[] | null };
-      const conv = (data ?? []).find(
-        (c) => (c.participant_ids ?? []).length === 2 && c.participant_ids.includes(email.toLowerCase()),
+    try {
+      const res = await fetch('/api/conversations', { cache: 'no-store' });
+      if (!res.ok) return;
+      const rows = (await res.json()) as Conversation[];
+      const target = me.toLowerCase();
+      const other = email.toLowerCase();
+      const conv = rows.find(
+        (c) =>
+          (c.participant_ids ?? []).length === 2 &&
+          c.participant_ids.some((p) => p.toLowerCase() === target) &&
+          c.participant_ids.some((p) => p.toLowerCase() === other),
       );
       if (conv) {
         setConvId(conv.id);
-        setConvStatus(conv.status);
+        setConvStatus(conv.status as ConvStatus);
         setBlockedBy(conv.blocked_by || '');
       } else {
         setConvId(null);
         setConvStatus(null);
         setBlockedBy('');
       }
-    };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName(`public:conversations:${me}:${email}`))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => { load(); })
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase, me, email]);
+    } catch {
+      // keep the current status when the conversation list is unreachable
+    }
+  }, [me, email]);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial conversation lookup
+    void loadConversation();
+  }, [loadConversation]);
+
+  const applyConversation = useCallback(
+    (row: Conversation) => {
+      if (!me || !email || me.toLowerCase() === email.toLowerCase()) return;
+      const ids = (row?.participant_ids ?? []).map((p) => p.toLowerCase());
+      if (ids.length !== 2 || !ids.includes(me.toLowerCase()) || !ids.includes(email.toLowerCase())) return;
+      setConvId(row.id);
+      setConvStatus(row.status as ConvStatus);
+      setBlockedBy(row.blocked_by || '');
+    },
+    [me, email],
+  );
+
+  useRealtime<Conversation>('conversation:new', applyConversation);
+  useRealtime<Conversation>('conversation:updated', applyConversation);
+  useRealtime<{ id: string }>('conversation:deleted', ({ id }) => {
+    if (id !== convId) return;
+    setConvId(null);
+    setConvStatus(null);
+    setBlockedBy('');
+  });
 
   const [backPath] = useState(() => {
     const role = session?.role ?? 'student';

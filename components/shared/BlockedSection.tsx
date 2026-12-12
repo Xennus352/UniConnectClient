@@ -2,8 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { Ban, Search, RotateCcw, Plus, Loader2, UserX, MessageSquare } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
-import { uniqueChannelName } from '@/lib/supabase/hooks';
+import { useRealtime } from '@/lib/realtime/client';
 import { useSession } from './session';
 import { useUniversityPeople, type UniversityPerson } from './useUniversityPeople';
 import { toast } from 'sonner';
@@ -46,7 +45,6 @@ function timeLabel(ts: number): string {
 }
 
 export default function BlockedSection({ bare = false }: { bare?: boolean }) {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const me = session?.email ?? '';
 
@@ -59,48 +57,51 @@ export default function BlockedSection({ bare = false }: { bare?: boolean }) {
 
   const { people, loading: peopleLoading, error: peopleError, refresh: peopleRefresh } = useUniversityPeople();
 
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch('/api/conversations', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as ConversationRow[];
+      const enriched: BlockedConv[] = (data ?? [])
+        .filter((conv) => conv.status === 'blocked')
+        .map((conv) => {
+          const meta = conv.participant_meta ?? [];
+          const participants = (conv.participant_ids as string[]) || [];
+          const groupEntry = meta.find((m) => m.email === '__GROUP__');
+          const isGroup = participants.length > 2 || !!groupEntry;
+          const otherEmail = participants.find((p) => p !== me) || '';
+          const otherMeta = meta.find((m) => m.email === otherEmail);
+          const other = {
+            email: otherEmail,
+            name: otherMeta?.name || otherEmail,
+            initials: otherMeta?.initials || otherEmail.slice(0, 2).toUpperCase(),
+          };
+          return {
+            id: conv.id,
+            status: (conv.status as ConvStatus) || 'blocked',
+            blockedBy: conv.blocked_by || '',
+            createdAt: conv.created_at || 0,
+            lastMessageAt: conv.last_message_at || 0,
+            preview: conv?.preview ?? '',
+            isGroup,
+            other,
+          };
+        });
+      setBlocked(enriched.filter((c) => !c.isGroup).sort((a, b) => b.createdAt - a.createdAt));
+    } catch (error) {
+      console.error(error);
+      setBlocked([]);
+    }
+  }, [me]);
+
   useEffect(() => {
     if (!me) return;
-    const load = async () => {
-      const { data, error } = (await supabase
-        .from('conversations')
-        .select('*')
-        .contains('participant_ids', [me])
-        .eq('status', 'blocked')
-        .order('created_at', { ascending: false })) as { data: ConversationRow[] | null; error: { message: string } | null };
-      if (error) { console.error(error); setBlocked([]); return; }
-      const enriched: BlockedConv[] = (data ?? []).map((conv) => {
-        const meta = conv.participant_meta ?? [];
-        const participants = (conv.participant_ids as string[]) || [];
-        const groupEntry = meta.find((m) => m.email === '__GROUP__');
-        const isGroup = participants.length > 2 || !!groupEntry;
-        const otherEmail = participants.find((p) => p !== me) || '';
-        const otherMeta = meta.find((m) => m.email === otherEmail);
-        const other = {
-          email: otherEmail,
-          name: otherMeta?.name || otherEmail,
-          initials: otherMeta?.initials || otherEmail.slice(0, 2).toUpperCase(),
-        };
-        return {
-          id: conv.id,
-          status: (conv.status as ConvStatus) || 'blocked',
-          blockedBy: conv.blocked_by || '',
-          createdAt: conv.created_at || 0,
-          lastMessageAt: conv.last_message_at || 0,
-          preview: conv?.preview ?? '',
-          isGroup,
-          other,
-        };
-      });
-      setBlocked(enriched.filter((c) => !c.isGroup));
-    };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName('public:conversations:blocked'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => load())
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase, me]);
+    void load();
+  }, [me, load]);
+
+  useRealtime<ConversationRow>('conversation:new', () => { void load(); });
+  useRealtime<ConversationRow>('conversation:updated', () => { void load(); });
+  useRealtime<{ id: string }>('conversation:deleted', () => { void load(); });
 
   const unblock = async (conv: BlockedConv) => {
     if (busyId) return;

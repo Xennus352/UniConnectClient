@@ -1,0 +1,8 @@
+node_modules
+.next
+.git
+.env
+.env.*
+*.tsbuildinfo
+docker_uniconnect_clone_data
+npm-debug.log*

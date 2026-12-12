@@ -24,7 +24,7 @@ export interface UserDoc {
   failedLoginAttempts?: number;
   accountLockedUntil?: string | null;
   registrationStatus?: string;
-  lastLogin?: string | null;
+  lastLogin?: string | Date | null;
 }
 
 export interface StaffDoc {
@@ -139,7 +139,7 @@ export async function login(rawEmail: string, password: string): Promise<LoginRe
 
   await users.updateOne(
     { _id: user._id },
-    { $set: { failedLoginAttempts: 0, lastLogin: new Date().toISOString(), updatedAt: new Date() } }
+    { $set: { failedLoginAttempts: 0, lastLogin: new Date(), updatedAt: new Date() } }
   );
 
   const resolvedRole = clientRole(user.roleName, unitName);

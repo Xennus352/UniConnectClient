@@ -27,22 +27,17 @@ export default function DataTable({ columns, data, pageSize = 10 }: DataTablePro
 
   return (
     <div className="overflow-x-auto">
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+      <table className="w-full border-collapse">
         <thead>
           <tr>
             {columns.map((col) => (
               <th
                 key={col.key}
+                className="text-left px-4 py-3 text-[11px] uppercase font-semibold tracking-[0.06em]"
                 style={{
-                  textAlign: 'left',
-                  padding: '12px 16px',
-                  fontSize: 11.5,
-                  textTransform: 'uppercase',
                   color: 'var(--text-light)',
-                  fontWeight: 700,
-                  letterSpacing: '0.5px',
-                  borderBottom: '1.5px solid var(--secondary)',
-                  backgroundColor: 'var(--secondary-lighter)',
+                  borderBottom: '1px solid var(--divider)',
+                  backgroundColor: 'var(--surface-soft)',
                 }}
               >
                 {col.label}
@@ -52,15 +47,14 @@ export default function DataTable({ columns, data, pageSize = 10 }: DataTablePro
         </thead>
         <tbody>
           {rows.map((row, i) => (
-            <tr key={i} className="hover:[&>td]:bg-[var(--divider-soft)]">
+            <tr key={i} className="row-hover-divider-cells transition-colors">
               {columns.map((col) => (
                 <td
                   key={col.key}
+                  className="px-4 py-3.5 text-[13.5px]"
                   style={{
-                    padding: '14px 16px',
-                    fontSize: 14,
                     color: 'var(--text)',
-                    borderBottom: '1px solid var(--divider)',
+                    borderBottom: '1px solid var(--divider-soft)',
                   }}
                 >
                   {col.render ? col.render(row[col.key], row) : row[col.key]}
@@ -72,42 +66,24 @@ export default function DataTable({ columns, data, pageSize = 10 }: DataTablePro
       </table>
       {totalPages > 1 && (
         <div
-          className="flex items-center justify-between px-4 py-3"
-          style={{ borderTop: '1px solid var(--divider)', fontSize: 12.5, color: 'var(--text-light)' }}
+          className="flex items-center justify-between px-4 py-3 text-[12.5px]"
+          style={{ borderTop: '1px solid var(--divider)', color: 'var(--text-light)' }}
         >
-          <span>
-            {data.length} {data.length === 1 ? 'row' : 'rows'} • Page {current + 1} of {totalPages}
+          <span className="tabular-nums">
+            {data.length} {data.length === 1 ? 'row' : 'rows'} &middot; Page {current + 1} of {totalPages}
           </span>
           <div className="flex items-center gap-2">
             <button
               onClick={() => setPage((p) => Math.max(0, p - 1))}
               disabled={current === 0}
-              style={{
-                padding: '6px 14px',
-                borderRadius: 'var(--radius-sm)',
-                border: '1.5px solid var(--surface-border)',
-                background: 'transparent',
-                color: current === 0 ? 'var(--text-lighter)' : 'var(--primary)',
-                cursor: current === 0 ? 'not-allowed' : 'pointer',
-                fontWeight: 600,
-                fontSize: 12,
-              }}
+              className="btn btn-sm btn-outline rounded-full px-4"
             >
               Previous
             </button>
             <button
               onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
               disabled={current === totalPages - 1}
-              style={{
-                padding: '6px 14px',
-                borderRadius: 'var(--radius-sm)',
-                border: '1.5px solid var(--surface-border)',
-                background: 'transparent',
-                color: current === totalPages - 1 ? 'var(--text-lighter)' : 'var(--primary)',
-                cursor: current === totalPages - 1 ? 'not-allowed' : 'pointer',
-                fontWeight: 600,
-                fontSize: 12,
-              }}
+              className="btn btn-sm btn-outline rounded-full px-4"
             >
               Next
             </button>

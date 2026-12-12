@@ -3,14 +3,11 @@
 import { useMemo, useState } from 'react';
 import { CalendarCheck, MapPin, Users, Plus, X, Trash2, Image as ImageIcon } from 'lucide-react';
 import { toast } from 'sonner';
-import { useSupabase } from '@/utils/supabase/client';
-import { useEvents, useEventRegistrations } from '@/lib/supabase/hooks';
+import { useEvents, useEventRegistrations } from '@/lib/hooks';
 import { useSession } from './session';
 import EventRosterModal from './EventRosterModal';
 import EventDetailsModal from './EventDetailsModal';
-import type { Database } from '@/utils/supabase/types';
-
-type EventRow = Database['public']['Tables']['events']['Row'];
+import type { EventRow } from '@/lib/types';
 
 const CATEGORY_STYLE: Record<string, { bg: string; color: string }> = {
   Sports: { bg: 'rgba(52,211,153,0.15)', color: '#16a34a' },
@@ -33,15 +30,14 @@ function formatDate(ts: number): string {
 }
 
 export default function EventsSection() {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const me = session?.email ?? '';
   const role = session?.role ?? '';
   const canCreate = role === 'admin' || role === 'student-affair';
 
-  const { events, loading, hasError, refresh } = useEvents(supabase, role);
+  const { events, loading, hasError, refresh } = useEvents(role);
   const eventIds = useMemo(() => (events ?? []).map((e) => e.id), [events]);
-  const { registrations } = useEventRegistrations(supabase, eventIds, me);
+  const { registrations } = useEventRegistrations(eventIds, me);
 
   const [filter, setFilter] = useState('All Events');
   const [creating, setCreating] = useState(false);
@@ -94,19 +90,18 @@ export default function EventsSection() {
     if (!title) { toast.error('Event title is required'); return; }
     if (!Number.isFinite(dateMs)) { toast.error('Please choose an event date'); return; }
     setSaving(true);
-    let uploadedPath: string | null = null;
+    let uploadedKey: string | null = null;
     try {
       let imageUrl: string | null = null;
       if (selectedImage) {
-        const fileExt = selectedImage.name.split('.').pop()?.toLowerCase() || 'jpg';
-        const fileName = `${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
-        const { error: uploadError } = await supabase.storage
-          .from('event-images')
-          .upload(fileName, selectedImage);
-        if (uploadError) throw new Error(uploadError.message || 'Could not upload cover image');
-        uploadedPath = fileName;
-        const { data: urlData } = supabase.storage.from('event-images').getPublicUrl(fileName);
-        imageUrl = urlData.publicUrl;
+        const uploadBody = new FormData();
+        uploadBody.append('folder', 'event-images');
+        uploadBody.append('file', selectedImage);
+        const uploadRes = await fetch('/api/uploads', { method: 'POST', body: uploadBody });
+        const uploadData = await uploadRes.json().catch(() => ({}));
+        if (!uploadRes.ok) throw new Error(uploadData.message || 'Could not upload cover image');
+        uploadedKey = uploadData.key ?? null;
+        imageUrl = uploadData.url ?? null;
       }
       const res = await fetch('/api/events', {
         method: 'POST',
@@ -128,8 +123,8 @@ export default function EventsSection() {
       setCreating(false);
       resetForm();
     } catch (err) {
-      if (uploadedPath) {
-        await supabase.storage.from('event-images').remove([uploadedPath]).catch(() => null);
+      if (uploadedKey) {
+        await fetch(`/api/uploads?key=${encodeURIComponent(uploadedKey)}`, { method: 'DELETE' }).catch(() => null);
       }
       toast.error(err instanceof Error ? err.message : 'Could not create event');
     } finally {

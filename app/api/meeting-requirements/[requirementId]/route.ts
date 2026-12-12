@@ -36,19 +36,15 @@ export async function PUT(request: Request, { params }: Ctx) {
   const guard = await requireHodOrAdmin(identity, course.unitId);
   if (!guard.ok) return NextResponse.json({ message: guard.message }, { status: 403 });
 
-  // A course may hold at most one requirement per meeting type.
+  // The `_id` is `cmr-<courseCode>-<meetingType>` and is immutable. Changing
+  // meetingType here could therefore leave the document's id describing a
+  // different type, so we refuse that operation; it must be split into a delete
+  // plus a new requirement outside this route.
   if (parsed.value.meetingType !== existing.meetingType) {
-    const clash = await requirements.findOne({
-      _id: { $ne: requirementId },
-      courseId: existing.courseId,
-      meetingType: parsed.value.meetingType,
-    });
-    if (clash) {
-      return NextResponse.json(
-        { message: `Course ${course.courseCode} already has a ${parsed.value.meetingType} requirement` },
-        { status: 409 }
-      );
-    }
+    return NextResponse.json(
+      { message: `meetingType cannot be changed from ${existing.meetingType} to ${parsed.value.meetingType}` },
+      { status: 400 }
+    );
   }
 
   const added = parsed.value.sessionsPerWeek * parsed.value.periodsPerSession;

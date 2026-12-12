@@ -79,7 +79,7 @@ Source of truth for behaviour: `D:\UniConnect\UniConnectProductionServer\src\mai
 
 ## 3. NEW: `rooms`
 
-Requested attributes: `room_id`, `room_number`, `room_type` (CLASS | LAB), `building`
+Requested attributes: `room_id`, `room_number`, `room_type` (CLASS | LAB | THEATRE), `building`
 (MAIN | NEW), `capacity`.
 
 ```js
@@ -89,7 +89,7 @@ Requested attributes: `room_id`, `room_number`, `room_type` (CLASS | LAB), `buil
                               //     API-created rows get a uuid. Uniqueness comes from
                               //     the { building, roomNumber } index, not from _id.
   roomNumber: 'M101',         // room_number
-  roomType: 'CLASS',          // room_type: 'CLASS' | 'LAB'
+  roomType: 'CLASS',          // room_type: 'CLASS' | 'LAB' | 'THEATRE'
   building: 'MAIN',           // building:  'MAIN'  | 'NEW'
   capacity: 60,               // number of students the room seats
   isActive: true,             // false = structurally present but not schedulable
@@ -103,7 +103,7 @@ Requested attributes: `room_id`, `room_number`, `room_type` (CLASS | LAB), `buil
 | Rule | Enforcement |
 |---|---|
 | `roomNumber` non-empty, unique within a `building` | unique index `{ building: 1, roomNumber: 1 }`; create/update returns **409** on clash |
-| `roomType` ∈ `{ CLASS, LAB }` | validated in `lib/rooms.ts` |
+| `roomType` ∈ `{ CLASS, LAB, THEATRE }` | validated in `lib/rooms.ts` |
 | `building` ∈ `{ MAIN, NEW }` | validated in `lib/rooms.ts` |
 | `capacity` integer > 0 | validated in `lib/rooms.ts` (also ≥ 1, ≤ 1000) |
 | Cannot delete a room referenced by a schedule | `DELETE /api/rooms/[roomId]` returns **409** while `classSchedules` reference it; deactivate (`isActive: false`) instead |
@@ -118,14 +118,56 @@ rooms: { isActive: 1 }
 
 ### Seeding
 
-`scripts/seed.mjs` seeds two buildings:
+`scripts/seed.mjs` seeds the approved 37-room inventory:
 
 | Building | Type | Rooms | Capacity |
 |---|---|---|---|
-| MAIN | CLASS | `M101`–`M108` | 60 |
-| MAIN | LAB | `ML201`–`ML204` | 40 |
-| NEW | CLASS | `N101`–`N106` | 50 |
-| NEW | LAB | `NL201`–`NL203` | 30 |
+| MAIN | CLASS | `M101`–`M105`, `M201`–`M209`, `M304`, `M307` | 60 |
+| MAIN | LAB | `M106`–`M109` | 50 |
+| NEW | CLASS | `N101`–`N106`, `N201`–`N203`, `N301`–`N306` | 60 |
+| NEW | THEATRE | `T101`–`T102` | 120 |
+
+### NEW: `sectionRooms`
+
+One exclusive home classroom per `(semesterId, sectionId)`. Non-combined
+lectures for a section are placed in this room, so a section is never scattered
+across several classrooms.
+
+```js
+// sectionRooms
+{
+  _id: 'section-room-semester-8-section-A', // section-room-<semesterId>-<sectionId>
+  semesterId: 'semester-8',
+  semesterNo: 8,
+  sectionId: 'section-A',
+  sectionName: 'A',
+  roomId: 'room-MAIN-M208',   // ref rooms (must be an active CLASS room)
+  roomNumber: 'M208',         // denormalised for display
+  building: 'MAIN',           // denormalised; must match the semester building
+  capacity: 60,               // denormalised
+  createdAt: Date,
+  updatedAt: Date,
+}
+```
+
+| Rule | Enforcement |
+|---|---|
+| Semester 1–4 → NEW building; 5–8 → MAIN building | `PUT /api/section-rooms` rejects a room in the wrong building |
+| Home room must be an active `CLASS` room | `PUT /api/section-rooms` rejects `LAB`/`THEATRE`, inactive and missing rooms |
+| A room can be the home room of only one section | `PUT` returns **409** when another `sectionRooms` row already uses the room |
+| Missing overrides | `GET /api/section-rooms` merges explicit rows with a deterministic default mapping (`lib/section-rooms.ts`) and marks each row `CONFIGURED`, `DEFAULT` or `MISSING` (no classroom left, or the configured room was deleted) |
+| Persistence | `node --experimental-transform-types --env-file=.env.local scripts/seed-section-rooms.ts` seeds defaults with `$setOnInsert`; existing overrides are never overwritten |
+
+Indexes:
+
+```js
+sectionRooms: { roomId: 1 }   // conflict lookup for PUT
+```
+
+`GET /api/section-rooms` is readable by any authenticated role. `PUT
+/api/section-rooms` is admin-only. The generation worker reads the mapping
+through `lib/generation/room-allocation-service.ts`; if the collection is empty
+it derives the same deterministic mapping in memory without writing.
 
 ---
 
@@ -182,38 +224,51 @@ classSchedules: { teachingGroupId: 1 }
 
 ### Room allocation rules (new behaviour)
 
-**Decisions taken:** room assignment is **automatic during generation** (admins may
-still change it afterwards), and capacity is a **soft preference** — a cohort may
-overflow a room when nothing larger is free, and the overflow is reported as a warning
-rather than failing the generation.
+Room assignment is **automatic during generation**; admins may override the
+section home-room mapping afterwards. The allocator is deterministic and never
+silently scatters a section: when the policy cannot be satisfied it returns a
+machine-readable issue and generation fails with that reason.
 
-The old backend had **no room concept at all** (its "capacity" logic was about free
-*periods* per section, not seats). Room assignment is therefore new, and these rules
-extend the ported solver:
+1. **Non-combined lecture → the section's home room.** A lecture with exactly
+   one section is placed in that `(semesterId, sectionId)` home classroom from
+   `sectionRooms`. Example: Semester 8 / Section A → `M208` for every
+   non-combined Semester 8 / Section A lecture. A missing mapping, a room that
+   is not an active `CLASS` room, the wrong building, insufficient capacity, or
+   an occupied home room is an issue — the allocator does not fall back to a
+   different classroom for that row.
+2. **Combined class → a theatre.** Any non-lab session shared by two or more
+   sections (`A+B`, `A+B+C`, `A+B+CT`, …) uses `T101`/`T102`, regardless of
+   cohort size. A combined session is one physical delivery, so every member
+   section sees the same theatre. Every weekly session of the same combined
+   group prefers the same theatre.
+3. **Laboratory → any of the four laboratories.** A `LAB` session uses
+   `M106`–`M109` only. No laboratory is owned by a department, faculty or unit;
+   any lab course may use any of the four labs. The same free lab is preferred
+   for all weekly sessions of a course, and the allocator falls back to another
+   free lab when it is occupied rather than failing generation.
+4. **Capacity is enforced when known.** A room must seat the whole delivery:
+   one section for a single-section lecture, the sum of member sections for a
+   combined class. If the headcount is unavailable the row is stored as
+   `capacityStatus: 'UNKNOWN'`; a headcount is never invented.
+5. **No double-booking.** A room cannot host two overlapping sessions on the
+   same day. Overlap is a slot-range intersection using
+   `timeSlots.displayOrder`. The check runs across every non-`CANCELLED`
+   schedule of the term, not just the active generation.
+6. **Building policy.** Semesters 1–4 use NEW-building classrooms; semesters
+   5–8 use MAIN-building classrooms. Theatres are in NEW; labs are in MAIN.
+7. **Determinism.** Allocation order is stable (combined groups, then labs,
+   then single-section lectures; group key, day, period, course, sections), so
+   allocating the same input twice yields identical rooms.
 
-1. **Type match** — a `LECTURE` session must be placed in a `CLASS` room; a `LAB`
-   session in a `LAB` room. (Configurable later: allow `LAB` in a `CLASS` room as a
-   fallback when no lab is free.)
-2. **Capacity (soft)** — prefer `room.capacity >= cohort size`. Cohort size for a
-   single-section assignment is the number of students in that section for the course's
-   semester; for a combined group (`teachingGroupId`) it is the **sum over member
-   sections**. If no room fits, the smallest available room of the right type is used
-   and the overflow is recorded as a warning. This reuses the eligibility/curriculum
-   logic already needed by the solver (`GenerationSnapshot`,
-   `CurriculumEligibilityService`).
-3. **No double-booking** — a room cannot host two overlapping sessions on the same day.
-   Overlap is a slot-range intersection using `timeSlots.displayOrder` (the JPA check was
-   `hasSlotOverlap`). Because drafts coexist with published schedules for the same term,
-   the check runs across every non-`CANCELLED` schedule of that `termId`, not just the
-   active generation.
-4. **Soft preferences** (scoring, not hard constraints) — same building as the staff
-   member's adjacent sessions to reduce travel; keep a cohort in one building per day;
-   prefer the smallest sufficient room to leave large rooms free; prefer fitting over
-   overflow.
+The validator (`validateRoomAllocation`) reports `LAB_IN_CLASSROOM`,
+`CLASSROOM_WRONG_BUILDING`, `CAPACITY_EXCEEDED`, `ROOM_DOUBLE_BOOKED`,
+`MISSING_ROOM`, `ROOM_TYPE_NOT_ALLOCATABLE`, `NOT_SECTION_HOME_ROOM`,
+`COMBINED_NOT_IN_THEATRE` and `HOME_ROOM_WRONG_BUILDING`.
 
-Manual editing keeps the same validation: `PUT /api/schedules/[scheduleId]` (or the swap
-endpoints) must re-check type + capacity + double-booking and report conflicts the way
-`LecturerConflictResponse` / `SwapScheduleResponse.conflicts` already do.
+Manual editing keeps the same validation: `PUT /api/schedules/[scheduleId]` (or
+the swap endpoints) must re-check type + capacity + double-booking and report
+conflicts the way `LecturerConflictResponse` / `SwapScheduleResponse.conflicts`
+already do.
 
 ---
 
@@ -246,14 +301,20 @@ values.
 // timeSlots
 { _id, periodNo, startTime: 'HH:mm:ss', endTime: 'HH:mm:ss', displayOrder }
 
+// academicTerms                  unique: (termId implied by _id)
+{ _id, academicYear, startDate: 'YYYY-MM-DD', endDate: 'YYYY-MM-DD',
+  status: 'ACTIVE'|'UPCOMING'|'INACTIVE', examTypeId: null|'exam-type-midterm'|'exam-type-final' }
+
 // teachingAssignments           unique: (termId, courseId, sectionId)
 { _id, courseId, courseCode, courseName, staffId, staffNo, sectionId, sectionName,
   termId, assignmentStatus: 'PENDING'|'ACTIVE'|'COMPLETED'|'CANCELLED',
-  assignedAt, assignedByStaffId }
+  assignedAt, assignedByStaffId,
+  rolledFromTermId?, rolledFromAssignmentId? }   // set only on rollover copies
 
 // teachingAssignmentGroups      members embedded (was a join table)
 { _id, termId, courseId, courseCode, courseName, semesterNo, groupName, createdAt,
-  members: [ { assignmentId, staffId, staffNo, staffName, sectionId, sectionName } ] }
+  members: [ { assignmentId, staffId, staffNo, staffName, sectionId, sectionName } ],
+  rolledFromTermId?, rolledFromGroupId? }        // set only on rollover copies
 
 // classSchedules                see §4
 
@@ -296,7 +357,7 @@ values.
 | Enum | Values |
 |---|---|
 | `RegistrationStatus` | `PENDING`, `APPROVED`, `REJECTED` |
-| `TermStatus` | `ACTIVE`, `INACTIVE`, `COMPLETED` |
+| `TermStatus` | `ACTIVE`, `INACTIVE`, `COMPLETED` (the Mongo clone adds `UPCOMING` for the next academic year) |
 | `AssignmentStatus` | `PENDING`, `ACTIVE`, `COMPLETED`, `CANCELLED` |
 | `AttendanceStatus` | `PRESENT`, `ABSENT` |
 | `BatchStatus` | `UPLOADED`, `PROCESSING`, `COMPLETED`, `FAILED`, `PUBLISHED` |

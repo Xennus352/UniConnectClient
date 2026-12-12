@@ -1,105 +1,69 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { withId, parseLimit, unauth, badRequest, forbidden, notFound } from '@/lib/route-helpers';
+import { emitToConversation, emitToUsers } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import { insertNotification } from '@/lib/social';
+import { isGroupConversation } from '@/lib/social';
+import type { Conversation, ChatMessage, ChatAttachment, ParticipantMeta } from '@/lib/types';
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
-  const { id } = await params;
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
+type Ctx = { params: Promise<{ id: string }> };
 
-  const { data: conv, error: cErr } = await supabase
-    .from('conversations')
-    .select('*')
-    .eq('id', id)
-    .single();
-  if (cErr || !conv) return NextResponse.json({ message: cErr?.message || 'Conversation not found' }, { status: 404 });
-  if (!conv.participant_ids.includes(identity.email)) {
-    return NextResponse.json({ message: 'Not a participant' }, { status: 403 });
-  }
+const MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024;
 
-  const participantMeta = (conv.participant_meta as Array<{ email?: string }> | null) ?? [];
-  const isGroup = (conv.participant_ids?.length ?? 0) > 2 || participantMeta.some((m) => m.email === '__GROUP__');
-  const now = Date.now();
-
-  if (isGroup) {
-    const { data: msgs, error: mErr } = await supabase
-      .from('chat_messages')
-      .select('id')
-      .eq('conversation_id', id)
-      .neq('sender_email', identity.email);
-    if (mErr) return NextResponse.json({ message: mErr.message }, { status: 500 });
-    if (msgs && msgs.length > 0) {
-      await supabase
-        .from('message_reads')
-        .upsert(
-          msgs.map((msg) => ({
-            message_id: msg.id,
-            conversation_id: id,
-            reader_email: identity.email,
-            read_at: now,
-          })),
-          { onConflict: 'message_id,reader_email', ignoreDuplicates: true }
-        );
-    }
-    await supabase
-      .from('chat_messages')
-      .update({ is_read: true })
-      .eq('conversation_id', id)
-      .neq('sender_email', identity.email)
-      .eq('is_read', false);
-  } else {
-    await supabase
-      .from('chat_messages')
-      .update({ is_read: true })
-      .eq('conversation_id', id)
-      .neq('sender_email', identity.email)
-      .eq('is_read', false);
-  }
-
-  const unreadMap = { ...((conv.unread_map ?? {}) as Record<string, number>) };
-  unreadMap[identity.email] = 0;
-  await supabase.from('conversations').update({ unread_map: unreadMap }).eq('id', id);
-  return NextResponse.json({ ok: true });
+async function loadConversation(id: string): Promise<Conversation | null> {
+  return collection<Conversation>(COL.conversations).findOne({ _id: id });
 }
 
-export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
-  const { id } = await params;
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  const { data: conv, error: cErr } = await supabase
-    .from('conversations')
-    .select('*')
-    .eq('id', id)
-    .single();
-  if (cErr || !conv) return NextResponse.json({ message: cErr?.message || 'Conversation not found' }, { status: 404 });
-  if (!conv.participant_ids.includes(identity.email)) {
-    return NextResponse.json({ message: 'Not a participant' }, { status: 403 });
-  }
-  const { data, error } = await supabase
-    .from('chat_messages')
-    .select('*')
-    .eq('conversation_id', id)
-    .order('created_at', { ascending: true });
-  if (error) return NextResponse.json({ message: error.message }, { status: 500 });
-  return NextResponse.json(data ?? []);
+function isParticipant(conv: Conversation, email: string): boolean {
+  return (conv.participant_ids ?? []).some((e) => e.toLowerCase() === email.toLowerCase());
 }
 
-export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+/**
+ * Newest `limit` messages, oldest-first (the chat window appends at the bottom
+ * and pages backwards with `?before=<oldest loaded created_at>`).
+ */
+export async function GET(request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
   const { id } = await params;
-  const { content, attachments, mentions } = (await request.json().catch(() => ({ content: '', attachments: undefined }))) as {
+
+  const conv = await loadConversation(id);
+  if (!conv) return notFound('Conversation not found');
+  if (!isParticipant(conv, identity.email)) return forbidden('Not a participant');
+
+  const url = new URL(request.url);
+  const limit = parseLimit(url.searchParams.get('limit'), 20, 200);
+  const before = Number(url.searchParams.get('before'));
+
+  const filter: Record<string, unknown> = { conversation_id: id };
+  if (Number.isFinite(before) && before > 0) filter.created_at = { $lt: before };
+
+  const rows = await collection<ChatMessage>(COL.chatMessages)
+    .find(filter)
+    .sort({ created_at: -1 })
+    .limit(limit)
+    .toArray();
+
+  return NextResponse.json(rows.reverse());
+}
+
+/** Send a message. */
+export async function POST(request: Request, { params }: Ctx) {
+  const identity = await getSessionIdentity();
+  if (!identity) return unauth();
+  const { id } = await params;
+
+  const { content, attachments, mentions } = (await request.json().catch(() => ({}))) as {
     content?: string;
-    attachments?: { name: string; size: number; mime: string; path: string }[];
+    attachments?: ChatAttachment[];
     mentions?: string[];
   };
   const text = (content ?? '').trim();
-
   const atts = Array.isArray(attachments) ? attachments : [];
+
   if (atts.length > 0) {
     const invalid = atts.some(
       (a) =>
@@ -109,43 +73,34 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         !a.path.startsWith(`${id}/`) ||
         typeof a.size !== 'number' ||
         a.size <= 0 ||
-        a.size > 20 * 1024 * 1024
+        a.size > MAX_ATTACHMENT_SIZE
     );
-    if (invalid) return NextResponse.json({ message: 'Invalid attachment metadata' }, { status: 400 });
+    if (invalid) return badRequest('Invalid attachment metadata');
   }
-  if (!text && atts.length === 0) return NextResponse.json({ message: 'Empty message' }, { status: 400 });
+  if (!text && atts.length === 0) return badRequest('Empty message');
 
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  const { data: conv, error: cErr } = await supabase
-    .from('conversations')
-    .select('*')
-    .eq('id', id)
-    .single();
-  if (cErr || !conv) return NextResponse.json({ message: cErr?.message || 'Conversation not found' }, { status: 404 });
-
-  if (!conv.participant_ids.includes(identity.email)) {
-    return NextResponse.json({ message: 'Not a participant' }, { status: 403 });
-  }
+  const conv = await loadConversation(id);
+  if (!conv) return notFound('Conversation not found');
+  if (!isParticipant(conv, identity.email)) return forbidden('Not a participant');
   if (conv.status === 'blocked') return NextResponse.json({ message: 'This conversation is blocked' }, { status: 409 });
   if (conv.status === 'pending') {
     return NextResponse.json({ message: 'Message request not accepted yet' }, { status: 409 });
   }
 
   const now = Date.now();
-  const participantMeta = (conv.participant_meta as Array<{ email?: string; name?: string }> | null) ?? [];
+  const participantMeta = (conv.participant_meta as ParticipantMeta[] | null) ?? [];
   const nameByEmail = new Map<string, string>();
   for (const p of participantMeta) {
-    if (p.email) nameByEmail.set(p.email.toLowerCase(), p.name || p.email.split('@')[0]);
+    if (p.email && p.email !== '__GROUP__') nameByEmail.set(p.email.toLowerCase(), p.name || p.email.split('@')[0]);
   }
+
+  // Derive @mentions from the text (names + `@everyone`), matched case-insensitively.
   const derived = new Set<string>();
-  const mentionPattern = (() => {
-    const names = [...new Set([...nameByEmail.values(), 'everyone'])].filter(Boolean).sort((a, b) => b.length - a.length);
-    if (names.length === 0) return null;
+  const names = [...new Set([...nameByEmail.values(), 'everyone'])].filter(Boolean).sort((a, b) => b.length - a.length);
+  if (names.length > 0) {
     const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-    return new RegExp(`@(${escaped})(?=\\s|$|[.,!?;:…])`, 'gi');
-  })();
-  if (mentionPattern) {
-    for (const match of text.match(mentionPattern) ?? []) {
+    const pattern = new RegExp(`@(${escaped})(?=\\s|$|[.,!?;:…])`, 'gi');
+    for (const match of text.match(pattern) ?? []) {
       const name = match.slice(1).toLowerCase();
       if (name === 'everyone') derived.add('everyone');
       else {
@@ -160,53 +115,140 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const email = (m ?? '').trim().toLowerCase();
     if (!email) continue;
     if (email === 'everyone') mentionSet.add('everyone');
-    else if ((conv.participant_ids as string[]).some((e) => e.toLowerCase() === email)) mentionSet.add(email);
+    else if ((conv.participant_ids ?? []).some((e) => e.toLowerCase() === email)) mentionSet.add(email);
   }
   const finalMentions = [...mentionSet];
 
-  const { data: message, error } = await supabase
-    .from('chat_messages')
-    .insert({
-      conversation_id: id,
-      sender_email: identity.email,
-      sender_name: identity.name,
-      content: text,
-      attachments: atts.length > 0 ? atts : undefined,
-      mentions: finalMentions.length > 0 ? finalMentions : undefined,
-      created_at: now,
-    })
-    .select()
-    .single();
-  if (error || !message) return NextResponse.json({ message: error?.message || 'Send failed' }, { status: 500 });
+  const message = withId({
+    conversation_id: id,
+    sender_email: identity.email,
+    sender_name: identity.name,
+    content: text,
+    attachments: atts.length > 0 ? atts : undefined,
+    mentions: finalMentions.length > 0 ? finalMentions : undefined,
+    is_read: false,
+    created_at: now,
+  }) as ChatMessage;
+  await collection<ChatMessage>(COL.chatMessages).insertOne(message);
 
-  const others = (conv.participant_ids as string[]).filter((e) => e !== identity.email);
+  const others = (conv.participant_ids ?? []).filter((e) => e !== identity.email);
   const unreadMap = { ...((conv.unread_map ?? {}) as Record<string, number>) };
   for (const e of others) unreadMap[e] = (unreadMap[e] ?? 0) + 1;
-  await supabase
-    .from('conversations')
-    .update({
-      last_message_at: now,
-      preview: (text || (atts.length > 0 ? '[Attachment]' : '')).slice(0, 140),
-      unread_map: unreadMap,
-    })
-    .eq('id', id);
 
-  const notifyEmails = finalMentions.includes('everyone')
-    ? others
-    : others.filter((e) => finalMentions.includes(e.toLowerCase()));
-  if (notifyEmails.length > 0) {
-    await supabase.from('notifications').insert(
-      notifyEmails.map((email) => ({
-        recipient_email: email,
-        type: 'message',
-        message: `New message from ${identity.name}`,
-        conversation_id: id,
-        actor_email: identity.email,
-        actor_name: identity.name,
-        created_at: now,
-      }))
-    );
+  const preview = (text || (atts.length > 0 ? '[Attachment]' : '')).slice(0, 140);
+  const convs = collection<Conversation>(COL.conversations);
+  await convs.updateOne(
+    { _id: id },
+    { $set: { last_message_at: now, preview, unread_map: unreadMap } }
+  );
+  const updated = await loadConversation(id);
+
+  // Realtime: everyone in the conversation (room) and every participant (user
+  // room, so their sidebar badge updates even when the chat is closed).
+  const payload = { message, conversation: updated };
+  emitToConversation(id, RT.messageNew, payload);
+  emitToUsers(conv.participant_ids ?? [], RT.messageNew, payload);
+
+  const notifyEmails =
+    finalMentions.includes('everyone') ? others : others.filter((e) => finalMentions.includes(e));
+  for (const email of notifyEmails) {
+    await insertNotification({
+      recipient_email: email,
+      recipient_role: null,
+      type: 'message',
+      message: isGroupConversation(conv)
+        ? `${identity.name} mentioned you in a group chat`
+        : `New message from ${identity.name}`,
+      post_id: null,
+      conversation_id: id,
+      activity_id: null,
+      actor_email: identity.email,
+      actor_name: identity.name,
+      read: false,
+      created_at: now,
+    });
   }
 
   return NextResponse.json(message, { status: 201 });
+}
+
+/** Mark every incoming message in this conversation as read. */
+export async function PATCH(_request: Request, { params }: Ctx) {
+  const identity = await getSessionIdentity();
+  if (!identity) return unauth();
+  const { id } = await params;
+
+  const conv = await loadConversation(id);
+  if (!conv) return notFound('Conversation not found');
+  if (!isParticipant(conv, identity.email)) return forbidden('Not a participant');
+
+  const now = Date.now();
+  const messages = collection<ChatMessage>(COL.chatMessages);
+  const unreadIds = (
+    await messages
+      .find({ conversation_id: id, sender_email: { $ne: identity.email }, is_read: false })
+      .project<{ id: string }>({ id: 1 })
+      .toArray()
+  ).map((m) => m.id);
+
+  let newlyRead: string[] = [];
+  if (unreadIds.length > 0) {
+    type MessageReadDoc = {
+      _id: string;
+      id: string;
+      message_id: string;
+      conversation_id: string;
+      reader_email: string;
+      read_at: number;
+    };
+    const reads = collection<MessageReadDoc>(COL.messageReads);
+    const existing = await reads
+      .find({ conversation_id: id, reader_email: identity.email, message_id: { $in: unreadIds } })
+      .project<{ message_id: string }>({ message_id: 1 })
+      .toArray();
+    const seen = new Set(existing.map((r) => r.message_id));
+    newlyRead = unreadIds.filter((mid) => !seen.has(mid as string));
+    if (newlyRead.length > 0) {
+      await reads.insertMany(
+        newlyRead.map((message_id) =>
+          withId({ message_id, conversation_id: id, reader_email: identity.email, read_at: now })
+        ),
+        { ordered: false }
+      );
+    }
+  }
+
+  if (unreadIds.length > 0) {
+    await messages.updateMany(
+      { conversation_id: id, sender_email: { $ne: identity.email }, is_read: false },
+      { $set: { is_read: true } }
+    );
+  }
+
+  // Replace the whole unread_map object rather than using dot-notation
+  // (`unread_map.<email>`), because email addresses contain `.` (e.g. gmail.com)
+  // which MongoDB interprets as a nested subdocument path.
+  const prevUnreadMap = (conv.unread_map ?? {}) as Record<string, number>;
+  const hadUnreadCount = (prevUnreadMap[identity.email] ?? 0) > 0;
+  const nextUnreadMap: Record<string, number> = { ...prevUnreadMap, [identity.email]: 0 };
+
+  await collection<Conversation>(COL.conversations).updateOne(
+    { _id: id },
+    { $set: { unread_map: nextUnreadMap } }
+  );
+
+  if (newlyRead.length > 0 || hadUnreadCount || unreadIds.length > 0) {
+    const readPayload = {
+      conversation_id: id,
+      reader_email: identity.email,
+      reader_name: identity.name,
+      read_at: now,
+      message_ids: newlyRead,
+    };
+    emitToConversation(id, RT.messageRead, readPayload);
+    emitToUsers(conv.participant_ids ?? [], RT.messageRead, readPayload);
+    emitToUsers([identity.email], RT.conversationUpdated, { conversation_id: id });
+  }
+
+  return NextResponse.json({ ok: true });
 }

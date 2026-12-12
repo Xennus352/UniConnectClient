@@ -33,6 +33,7 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
       section: 'Academic',
       items: [
         { icon: 'CalendarDays', label: 'Timetable', id: 'timetable' },
+        { icon: 'FlaskConical', label: 'Lab Timetable', id: 'lab-timetable' },
         { icon: 'FileText', label: 'Exam Results', id: 'exam-results' },
         { icon: 'ClipboardCheck', label: 'Roll Call', id: 'roll-call' },
       ],
@@ -71,6 +72,7 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
         { icon: 'Users', label: 'Lecturers', id: 'lecturers' },
         { icon: 'ClipboardCheck', label: 'Roll Call', id: 'roll-call' },
         { icon: 'CalendarDays', label: 'Timetable', id: 'timetable' },
+        { icon: 'FlaskConical', label: 'Lab Timetable', id: 'lab-timetable' },
         { icon: 'CalendarCog', label: 'Timetable Generation', id: 'timetable-generation' },
         { icon: 'DoorOpen', label: 'Rooms', id: 'rooms' },
       ],
@@ -105,9 +107,14 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
     {
       section: 'Academic',
       items: [
+        { icon: 'BookOpen', label: 'Courses', id: 'courses' },
+        { icon: 'Users', label: 'Lecturers', id: 'lecturers' },
         { icon: 'FileText', label: 'Exam Results', id: 'exam-results' },
         { icon: 'ClipboardCheck', label: 'Roll Call', id: 'roll-call' },
         { icon: 'CalendarDays', label: 'Timetable', id: 'timetable' },
+        { icon: 'FlaskConical', label: 'Lab Timetable', id: 'lab-timetable' },
+        { icon: 'CalendarCog', label: 'Timetable Generation', id: 'timetable-generation' },
+        { icon: 'Sparkles', label: 'Timetable Generation V2', id: 'timetable-generation-v2' },
         { icon: 'DoorOpen', label: 'Rooms', id: 'rooms' },
       ],
     },
@@ -123,7 +130,6 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
       section: 'ADMINISTRATIVE',
       items: [
         { icon: 'ShieldCheck', label: 'Student Affairs', id: 'student-affairs' },
-        { icon: 'Coins', label: 'Finance', id: 'finance' },
         { icon: 'Landmark', label: 'Administrative', id: 'administrative' },
       ],
     },
@@ -133,7 +139,6 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
         { icon: 'GraduationCap', label: 'User \u2013 Students', id: 'user-students' },
         { icon: 'Presentation', label: 'User \u2013 Lecturers', id: 'user-lecturers' },
         { icon: 'ShieldCheck', label: 'User \u2013 Student Affairs', id: 'user-student-affairs' },
-        { icon: 'Coins', label: 'User \u2013 Finance', id: 'user-finance' },
         { icon: 'Landmark', label: 'User \u2013 Administrative Officers', id: 'user-administrative-officers' },
         { icon: 'UserCog', label: 'User \u2013 Admins', id: 'user-admins' },
       ],
@@ -167,10 +172,18 @@ export const MAIN_NAV: Record<UserRole, NavItem[]> = {
     {
       section: 'University',
       items: [
-        { icon: 'GraduationCap', label: 'Students', id: 'students' },
         { icon: 'CalendarCheck', label: 'Events', id: 'events' },
         { icon: 'Megaphone', label: 'Announcements', id: 'announcements' },
         { icon: 'Search', label: 'Lost & Found', id: 'lost-found' },
+      ],
+    },
+    {
+      section: 'User Management',
+      items: [
+        { icon: 'GraduationCap', label: 'User \u2013 Students', id: 'students' },
+        { icon: 'Presentation', label: 'User \u2013 Lecturers', id: 'user-lecturers' },
+        { icon: 'ShieldCheck', label: 'User \u2013 Student Affairs', id: 'user-student-affairs' },
+        { icon: 'Landmark', label: 'User \u2013 Administrative Officers', id: 'user-administrative-officers' },
       ],
     },
     {
@@ -198,13 +211,6 @@ export const MOCK_FEED: FeedItemData[] = [
     image: '/assets/images/mainCU.jpg',
     tags: [{ label: 'Event', color: 'badge-success', emoji: 'ðŸŽ‰' }],
     likes: 128, comments: 24, shares: 0,
-  },
-  {
-    id: '3', author: { initials: 'FN', name: 'Finance Office', role: 'Official', color: 'from-success to-success-dark/80' }, isVerified: true, timeAgo: '1 day ago',
-    content: 'Scholarship stipend for outstanding students will be distributed starting next Monday. Eligible students please prepare your bank account details and submit via the Finance portal.',
-    image: '/assets/images/projectShow.jpg',
-    tags: [{ label: 'Finance', color: 'badge-warning', emoji: 'ðŸ’°' }, { label: 'Official', color: 'badge-info', emoji: 'ðŸ“¢' }],
-    likes: 89, comments: 15, shares: 12,
   },
 ];
 

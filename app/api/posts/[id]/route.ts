@@ -1,73 +1,132 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { unauth } from '@/lib/route-helpers';
+import { emitToAll } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import { insertNotification, notify } from '@/lib/social';
+import type { Post } from '@/lib/types';
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
+const ALL_ROLES = ['student', 'lecturer', 'student-affair', 'admin'] as const;
+
+type Ctx = { params: Promise<{ id: string }> };
+
+export async function GET(request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
+  const { id } = await params;
 
+  const fields = (new URL(request.url).searchParams.get('fields') ?? '')
+    .split(',')
+    .map((f) => f.trim())
+    .filter(Boolean);
+
+  const projection = fields.length > 0 ? Object.fromEntries(fields.map((f) => [f, 1])) : undefined;
+  const post = await collection<Post>(COL.posts).findOne({ _id: id }, projection ? { projection } : {});
+  if (!post) return NextResponse.json({ message: 'Post not found' }, { status: 404 });
+  return NextResponse.json(post);
+}
+
+export async function PATCH(request: Request, { params }: Ctx) {
+  const identity = await getSessionIdentity();
+  if (!identity) return unauth();
   const { id } = await params;
   if (!id) return NextResponse.json({ message: 'Missing post id' }, { status: 400 });
 
-  const body = (await request.json().catch(() => ({}))) as { content?: string; status?: string; moderationNote?: string };
-
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  const { data: post, error: fetchErr } = await supabase
-    .from('posts')
-    .select('author_email')
-    .eq('id', id)
-    .single();
-  if (fetchErr || !post) return NextResponse.json({ message: fetchErr?.message || 'Post not found' }, { status: 404 });
+  const body = (await request.json().catch(() => ({}))) as {
+    content?: string;
+    status?: string;
+    moderationNote?: string;
+    item_status?: 'lost' | 'found';
+  };
+  const posts = collection<Post>(COL.posts);
+  const post = await posts.findOne({ _id: id });
+  if (!post) return NextResponse.json({ message: 'Post not found' }, { status: 404 });
 
   const patch: Record<string, unknown> = {};
-  let contentEdited = false;
+  let notifyFoundAll = false;
 
   if (body.content !== undefined) {
     const text = String(body.content).trim();
     if (!text) return NextResponse.json({ message: 'Empty content' }, { status: 400 });
     if (post.author_email !== identity.email) return NextResponse.json({ message: 'Forbidden' }, { status: 403 });
-    const { data: current } = await supabase
-      .from('posts')
-      .select('content')
-      .eq('id', id)
-      .single();
-    if (current && current.content === text) {
-      return NextResponse.json({ ok: true, unchanged: true });
+    if (post.content === text) return NextResponse.json({ ok: true, unchanged: true });
+    patch.content = text;
+    patch.updated_at = Date.now();
+  }
+
+  if (body.item_status === 'lost' || body.item_status === 'found') {
+    const canToggleStatus =
+      post.author_email?.toLowerCase() === identity.email.toLowerCase() ||
+      identity.role === 'admin' ||
+      identity.role === 'student-affair';
+    if (!canToggleStatus) {
+      return NextResponse.json({ message: 'Only the post owner can update Lost & Found status' }, { status: 403 });
     }
-    patch['content'] = text;
-    contentEdited = true;
+    if (post.item_status !== body.item_status) {
+      patch.item_status = body.item_status;
+      patch.updated_at = Date.now();
+      if (body.item_status === 'found') {
+        notifyFoundAll = true;
+      }
+    }
   }
 
   if (body.status !== undefined || body.moderationNote !== undefined) {
-    if (identity.role !== 'admin' && identity.role !== 'student-affair') return NextResponse.json({ message: 'Forbidden' }, { status: 403 });
-    if (body.status !== undefined) patch['status'] = body.status;
-    if (body.moderationNote !== undefined) patch['moderation_note'] = body.moderationNote;
+    if (identity.role !== 'admin' && identity.role !== 'student-affair')
+      return NextResponse.json({ message: 'Forbidden' }, { status: 403 });
+    if (body.status !== undefined) patch.status = body.status;
+    if (body.moderationNote !== undefined) patch.moderation_note = body.moderationNote;
   }
 
   if (Object.keys(patch).length === 0) {
     return NextResponse.json({ message: 'Nothing to update' }, { status: 400 });
   }
 
-  const { error: updErr } = await supabase.from('posts').update(patch).eq('id', id);
-  if (updErr) return NextResponse.json({ message: updErr.message }, { status: 500 });
+  await posts.updateOne({ _id: id }, { $set: patch });
+  const updated = await posts.findOne({ _id: id });
+  if (updated) emitToAll(RT.postUpdated, updated);
 
-  if (contentEdited) {
-    // updated_at drives the "edited" flag. Best-effort: ignore the error in
-    // case the column migration hasn't been applied yet.
-    await supabase.from('posts').update({ updated_at: Date.now() }).eq('id', id);
+  if (notifyFoundAll) {
+    const plainSnippet = String(post.content ?? '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const now = Date.now();
+    await notify(
+      ALL_ROLES.map((role) => ({
+        recipient_email: null,
+        recipient_role: role,
+        type: 'lost_found_resolved',
+        message: `🎉 Lost & Found Update: ${identity.name} marked their item as Found${plainSnippet ? ` — "${plainSnippet}${plainSnippet.length >= 80 ? '…' : ''}"` : ''}`,
+        post_id: id,
+        conversation_id: null,
+        activity_id: null,
+        actor_email: identity.email,
+        actor_name: identity.name,
+        read: false,
+        created_at: now,
+      }))
+    );
   }
 
   if (post.author_email && body.status !== undefined) {
-    await supabase.from('notifications').insert({
+    await insertNotification({
       recipient_email: post.author_email,
+      recipient_role: null,
       type: 'moderation',
       message:
         body.status === 'approved'
           ? 'Your post was approved and published'
           : `Your post was rejected${body.moderationNote ? `: ${body.moderationNote}` : ''}`,
       post_id: id,
+      conversation_id: null,
+      activity_id: null,
+      actor_email: identity.email,
+      actor_name: identity.name,
+      read: false,
       created_at: Date.now(),
     });
   }
@@ -75,27 +134,21 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   return NextResponse.json({ ok: true });
 }
 
-export async function DELETE(request: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function DELETE(_request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
-
+  if (!identity) return unauth();
   const { id } = await params;
   if (!id) return NextResponse.json({ message: 'Missing post id' }, { status: 400 });
 
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  const { data: post, error: fetchErr } = await supabase
-    .from('posts')
-    .select('author_email')
-    .eq('id', id)
-    .single();
-  if (fetchErr || !post) return NextResponse.json({ message: fetchErr?.message || 'Post not found' }, { status: 404 });
+  const posts = collection<Post>(COL.posts);
+  const post = await posts.findOne({ _id: id });
+  if (!post) return NextResponse.json({ message: 'Post not found' }, { status: 404 });
 
   if (post.author_email !== identity.email && identity.role !== 'admin' && identity.role !== 'student-affair') {
     return NextResponse.json({ message: 'Forbidden' }, { status: 403 });
   }
 
-  const { error: delErr } = await supabase.from('posts').delete().eq('id', id);
-  if (delErr) return NextResponse.json({ message: delErr.message }, { status: 500 });
-
+  await posts.deleteOne({ _id: id });
+  emitToAll(RT.postDeleted, { id });
   return NextResponse.json({ ok: true });
 }

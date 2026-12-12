@@ -1,0 +1,34 @@
+# UniConnect — local infrastructure.
+#
+# The whole system (Next.js app + Socket.IO realtime + MongoDB) runs from this
+# repository: `docker compose up -d` starts the database, `npm run dev` starts
+# the app (which serves pages, REST API and Socket.IO on one port).
+services:
+  mongo:
+    image: mongo:7
+    container_name: uniconnect-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: uniconnect
+      MONGO_INITDB_ROOT_PASSWORD: uniconnect
+      MONGO_INITDB_DATABASE: uniconnect
+    volumes:
+      # Named volume is pinned so data survives container recreation and
+      # matches the `.env.local` credentials in MONGODB_URI.
+      - uniconnect_mongo:/data/db
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mongosh --quiet 'mongodb://uniconnect:uniconnect@localhost:27017/uniconnect?authSource=admin' --eval \"db.adminCommand('ping').ok\" | grep 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  uniconnect_mongo:
+    name: uniconnect_mongo

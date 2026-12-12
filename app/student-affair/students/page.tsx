@@ -1,12 +1,12 @@
 'use client';
 
 import PageLayout from '@/components/shared/PageLayout';
-import { StudentsSection } from '@/components/student-affairs/sections';
+import UserManagementSection from '@/components/shared/UserManagementSection';
 
 export default function StudentsPage() {
   return (
     <PageLayout role="student-affair">
-      <StudentsSection />
+      <UserManagementSection target="students" />
     </PageLayout>
   );
 }

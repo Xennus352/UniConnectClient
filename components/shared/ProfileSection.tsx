@@ -3,18 +3,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { User, Newspaper, BadgeCheck, Pencil, Trash2, Check, X, LogOut, ImageOff } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
-import { usePostImageDownload } from '@/lib/supabase/usePostImage';
+import { usePostImageDownload } from '@/lib/usePostImage';
 import PostImageDownload from './PostImageDownload';
 import ImageLightbox from './ImageLightbox';
-import { uniqueChannelName } from '@/lib/supabase/hooks';
+import { useRealtime } from '@/lib/realtime/client';
 import { useSession } from './session';
 import { toast } from 'sonner';
 import { apiFetch, backendLogout } from './api';
 import type { UserRecord, StaffRecord, StudentRecord } from './api';
-import type { Database } from '@/utils/supabase/types';
-
-type Post = Database['public']['Tables']['posts']['Row'];
+import type { Post } from '@/lib/hooks';
 type PostFilter = 'all' | 'approved' | 'pending_review' | 'rejected';
 
 const POST_STATUS_META: Record<string, { label: string; badge: string; color: string }> = {
@@ -103,7 +100,6 @@ const EMPTY_PROFILE: BackendProfile = {
 export default function ProfileSection() {
   const router = useRouter();
   const { user: session, refresh } = useSession();
-  const supabase = useSupabase();
   const me = session?.email ?? '';
 
   const [myPosts, setMyPosts] = useState<Post[] | null>(null);
@@ -124,27 +120,36 @@ export default function ProfileSection() {
     router.replace('/');
   };
 
+  const loadMyPosts = useCallback(async () => {
+    if (!me) return;
+    try {
+      // Deliberately no `status` filter: "My Posts" lists every post of mine so
+      // the Published/Pending/Rejected tabs and their counters stay accurate.
+      const res = await fetch(`/api/posts?author=${encodeURIComponent(me)}&limit=100`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setMyPosts((await res.json()) as Post[]);
+    } catch {
+      setMyPosts((prev) => prev ?? []);
+    }
+  }, [me]);
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial posts load
     if (!me) { setMyPosts([]); return; }
-    const load = async () => {
-      const { data, error } = await supabase
-        .from('posts')
-        .select(
-          'id,author_email,author_name,author_initials,author_role,content,tags,status,ai_flags,moderation_note,created_at,updated_at,likes_count,comments_count,shares_count,item_status,item_location'
-        )
-        .eq('author_email', me)
-        .order('created_at', { ascending: false });
-      if (error) setMyPosts((prev) => prev ?? []);
-      else setMyPosts((data ?? []) as Post[]);
-    };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName('public:posts:myprofile'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, load)
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase, me]);
+    void loadMyPosts();
+  }, [me, loadMyPosts]);
+
+  useRealtime<Post>('post:new', (row) => {
+    if ((row?.author_email ?? '').toLowerCase() !== me.toLowerCase()) return;
+    void loadMyPosts();
+  });
+  useRealtime<Post>('post:updated', (row) => {
+    if ((row?.author_email ?? '').toLowerCase() !== me.toLowerCase()) return;
+    void loadMyPosts();
+  });
+  useRealtime<{ id: string }>('post:deleted', ({ id }) => {
+    setMyPosts((prev) => prev?.filter((p) => p.id !== id) ?? null);
+  });
 
   const [profile, setProfile] = useState<BackendProfile>(EMPTY_PROFILE);
   const [loading, setLoading] = useState(true);

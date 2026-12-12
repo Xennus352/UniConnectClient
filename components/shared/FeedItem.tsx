@@ -40,7 +40,7 @@ export default function FeedItem({ item }: FeedItemProps) {
   }, []);
 
   return (
-    <div className="flex gap-[14px] px-[22px] py-[18px] cursor-pointer transition-all hover:[background:linear-gradient(90deg,var(--surface-soft),transparent)]">
+    <div className="flex gap-[14px] px-[22px] py-[18px] cursor-pointer transition-all row-gradient-hover">
       <div
         className={`w-[42px] h-[42px] rounded-full bg-gradient-to-br ${item.author.color} flex items-center justify-center text-white font-bold shrink-0`}
         style={{ fontSize: 13, boxShadow: '0 3px 10px rgba(0,0,0,0.08)' }}

@@ -6,11 +6,14 @@ import { unauth, badRequest, notFound } from '@/lib/route-helpers';
 import {
   buildGroupName,
   findCourse,
+  groupMemberAssignmentIds,
   groupMemberFromAssignment,
   groupToDto,
   loadJoinContext,
   requireHodOrAdmin,
+  resolveBaseTermId,
   type TeachingAssignmentRow,
+  type TeachingGroupMemberRow,
   type TeachingGroupRow,
 } from '@/lib/curriculum';
 import type { TeachingGroupResponse } from '@/components/shared/api';
@@ -20,15 +23,30 @@ export async function GET(request: Request) {
   const identity = await getSessionIdentity();
   if (!identity) return unauth();
 
-  const termId = new URL(request.url).searchParams.get('termId');
+  const requestedTermId = new URL(request.url).searchParams.get('termId');
+  // An exam term owns no teaching data of its own; the combined classes live
+  // in the academic year's base term (the same fallback the generation input
+  // loader applies to teaching assignments).
+  const termId = requestedTermId ? await resolveBaseTermId(requestedTermId) : null;
   const groups = await collection<TeachingGroupRow>(COL.teachingAssignmentGroups)
     .find(termId ? { termId } : {})
     .toArray();
 
+  // `assignmentIds` resolves legacy groups whose `members[]` holds bare
+  // teaching-assignment ids instead of the denormalized member objects.
   const ctx = await loadJoinContext({
     courseIds: groups.map((g) => g.courseId),
-    staffIds: groups.flatMap((g) => (g.members ?? []).map((m) => m.staffId)),
-    sectionIds: groups.flatMap((g) => (g.members ?? []).map((m) => m.sectionId)),
+    assignmentIds: groups.flatMap((g) => groupMemberAssignmentIds(g)),
+    staffIds: groups.flatMap((g) =>
+      (g.members ?? [])
+        .filter((m): m is TeachingGroupMemberRow => typeof m !== 'string')
+        .map((m) => m.staffId)
+    ),
+    sectionIds: groups.flatMap((g) =>
+      (g.members ?? [])
+        .filter((m): m is TeachingGroupMemberRow => typeof m !== 'string')
+        .map((m) => m.sectionId)
+    ),
     termIds: groups.map((g) => g.termId),
   });
   const out: TeachingGroupResponse[] = groups.map((g) => groupToDto(g, ctx));
@@ -90,7 +108,11 @@ export async function POST(request: Request) {
     if (assignment.courseId !== courseId) {
       return badRequest('All assignments of a combined class must be for the same course');
     }
-    const inAnother = await groups.countDocuments({ 'members.assignmentId': id });
+    // The legacy member shape stores the bare assignment id, so both forms
+    // have to be matched.
+    const inAnother = await groups.countDocuments({
+      $or: [{ 'members.assignmentId': id }, { members: id }],
+    });
     if (inAnother > 0) {
       return badRequest('Assignment is already part of another combined class');
     }

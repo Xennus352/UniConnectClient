@@ -3,6 +3,8 @@ import "./globals.css";
 import Toaster from "@/components/shared/Toaster";
 import { SessionProvider } from "@/components/shared/SessionProvider";
 import { PresenceProvider } from "@/components/shared/PresenceProvider";
+import { LanguageProvider } from "@/components/shared/LanguageProvider";
+import QueryProvider from "./providers";
 
 export const metadata: Metadata = {
   title: "UniConnect - University Communication Platform",
@@ -27,12 +29,25 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+        <link
+          href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap"
+          rel="stylesheet"
+        />
       </head>
-      <body className="min-h-screen" style={{ fontFamily: "'Poppins', sans-serif" }}>
-        <SessionProvider>
-          <PresenceProvider>{children}</PresenceProvider>
-        </SessionProvider>
+      <body
+        className="min-h-screen antialiased selection:bg-primary/20 selection:text-base-content"
+        style={{
+          fontFamily:
+            "'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', sans-serif",
+        }}
+      >
+        <QueryProvider>
+          <LanguageProvider>
+            <SessionProvider>
+              <PresenceProvider>{children}</PresenceProvider>
+            </SessionProvider>
+          </LanguageProvider>
+        </QueryProvider>
         <Toaster />
       </body>
     </html>

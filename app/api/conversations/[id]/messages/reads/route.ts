@@ -1,29 +1,27 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { unauth, forbidden, notFound } from '@/lib/route-helpers';
+import type { Conversation } from '@/lib/types';
 
-export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
+type Ctx = { params: Promise<{ id: string }> };
+
+/** All read receipts for a conversation (who read which message). */
+export async function GET(_request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
   const { id } = await params;
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
 
-  const { data: conv, error: cErr } = await supabase
-    .from('conversations')
-    .select('*')
-    .eq('id', id)
-    .single();
-  if (cErr || !conv) return NextResponse.json({ message: cErr?.message || 'Conversation not found' }, { status: 404 });
-  if (!conv.participant_ids.includes(identity.email)) {
-    return NextResponse.json({ message: 'Not a participant' }, { status: 403 });
+  const conv = await collection<Conversation>(COL.conversations).findOne({ _id: id });
+  if (!conv) return notFound('Conversation not found');
+  if (!(conv.participant_ids ?? []).some((e) => e.toLowerCase() === identity.email.toLowerCase())) {
+    return forbidden('Not a participant');
   }
 
-  const { data, error } = await supabase
-    .from('message_reads')
-    .select('*')
-    .eq('conversation_id', id);
-  if (error) return NextResponse.json({ message: error.message }, { status: 500 });
-  return NextResponse.json(data ?? []);
+  const rows = await collection(COL.messageReads)
+    .find({ conversation_id: id })
+    .sort({ read_at: 1 })
+    .toArray();
+  return NextResponse.json(rows);
 }

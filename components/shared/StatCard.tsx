@@ -14,34 +14,45 @@ interface StatCardProps {
 export default function StatCard({ icon, iconBgClass = '', value, label, trend, extra }: StatCardProps) {
   return (
     <div
-      className="bg-base-100 backdrop-blur-xl p-5 cursor-pointer transition-all duration-300 ease-out hover:-translate-y-[3px] hover:shadow-[var(--shadow-md)] hover:border-base-300"
-      style={{
-        borderRadius: 'var(--radius-lg)',
-        border: '1px solid var(--surface-strong)',
-        boxShadow: 'var(--shadow-sm)',
-      }}
+      className="liquid-glass-card relative overflow-hidden p-5 transition-all duration-200 hover:-translate-y-0.5"
+      style={{ borderRadius: 'var(--radius-lg)' }}
     >
-      <div className="flex items-center justify-between mb-3">
-        <div
-          className={`w-11 h-11 rounded-[var(--radius-md)] flex items-center justify-center text-lg ${iconBgClass}`}
-          style={{ boxShadow: '0 4px 12px rgba(0,0,0,0.06)' }}
-        >
-          {icon}
-        </div>
-        {trend && (
-          <span
-            className="text-[11px] font-bold px-2 py-1 rounded-full"
-            style={{ color: 'var(--success)', backgroundColor: 'rgba(34,197,94,0.15)' }}
+      <div
+        className="pointer-events-none absolute inset-x-0 top-0 h-16 opacity-50"
+        style={{ background: 'var(--glass-highlight)' }}
+      />
+      <div className="relative z-10">
+        <div className="flex items-center justify-between mb-4">
+          <div
+            className={`w-10 h-10 rounded-[12px] flex items-center justify-center text-base ${iconBgClass}`}
+            style={{ border: '1px solid var(--glass-border)' }}
           >
-            {trend}
-          </span>
+            {icon}
+          </div>
+          {trend && (
+            <span
+              className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full"
+              style={{ color: 'var(--success)', backgroundColor: 'var(--tag-event-bg)' }}
+            >
+              {trend}
+            </span>
+          )}
+        </div>
+        <div
+          className="text-[28px] font-semibold leading-none tracking-[-0.03em] tabular-nums"
+          style={{ color: 'var(--text)' }}
+        >
+          {value}
+        </div>
+        <div className="mt-2 text-[13px] font-medium" style={{ color: 'var(--text-light)' }}>
+          {label}
+        </div>
+        {extra && (
+          <div className="mt-1 text-[12px]" style={{ color: 'var(--text-lighter)' }}>
+            {extra}
+          </div>
         )}
       </div>
-      <div style={{ fontSize: 28, fontWeight: 800, color: 'var(--accent)', letterSpacing: '-0.5px' }}>{value}</div>
-      <div className="mt-[3px]" style={{ fontSize: 13, color: 'var(--text-light)', fontWeight: 500 }}>{label}</div>
-      {extra && (
-        <div className="mt-1" style={{ fontSize: 12, color: 'var(--text-lighter)', fontWeight: 500 }}>{extra}</div>
-      )}
     </div>
   );
 }

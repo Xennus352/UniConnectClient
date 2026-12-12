@@ -1,50 +1,49 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { unauth, isMediaUrl } from '@/lib/route-helpers';
+import { emitToAll } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import type { EventRow } from '@/lib/types';
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
+type Ctx = { params: Promise<{ id: string }> };
+
+export async function PATCH(request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
   if (identity.role !== 'admin' && identity.role !== 'student-affair') {
-    return NextResponse.json({ message: 'Only admins and student affairs can change event visibility' }, { status: 403 });
+    return NextResponse.json({ message: 'Forbidden' }, { status: 403 });
   }
   const { id } = await params;
-
-  const body = (await request.json().catch(() => ({}))) as { visibility?: unknown };
-  if (body.visibility !== 'public' && body.visibility !== 'private') {
-    return NextResponse.json({ message: 'Visibility must be "public" or "private"' }, { status: 400 });
+  const body = (await request.json().catch(() => ({}))) as any;
+  const $set: Record<string, unknown> = {};
+  if (typeof body.title === 'string') $set.title = body.title.trim().slice(0, 120);
+  if (typeof body.description === 'string') $set.description = body.description.trim().slice(0, 2000);
+  if (typeof body.location === 'string') $set.location = body.location.trim().slice(0, 120);
+  if (typeof body.eventDate === 'number' && Number.isFinite(body.eventDate)) $set.event_date = body.eventDate;
+  if (typeof body.category === 'string') $set.category = body.category;
+  if (body.maxAttendees === null || (typeof body.maxAttendees === 'number' && body.maxAttendees > 0)) {
+    $set.max_attendees = body.maxAttendees;
   }
+  if (typeof body.imageUrl === 'string' && isMediaUrl(body.imageUrl.trim())) $set.image_url = body.imageUrl.trim().slice(0, 2048);
+  if (body.visibility === 'public' || body.visibility === 'private') $set.visibility = body.visibility;
 
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  const { data: event, error: fetchErr } = await supabase
-    .from('events')
-    .select('id, visibility')
-    .eq('id', id)
-    .single();
-  if (fetchErr || !event) return NextResponse.json({ message: fetchErr?.message || 'Event not found' }, { status: 404 });
-  if (event.visibility === body.visibility) return NextResponse.json({ ok: true, unchanged: true });
-
-  const { error } = await supabase.from('events').update({ visibility: body.visibility }).eq('id', id);
-  if (error) return NextResponse.json({ message: error.message }, { status: 500 });
-  return NextResponse.json({ ok: true, visibility: body.visibility });
+  const events = collection<EventRow>(COL.events);
+  await events.updateOne({ _id: id }, { $set });
+  const updated = await events.findOne({ _id: id });
+  if (updated) emitToAll(RT.eventUpdated, updated);
+  return NextResponse.json({ ok: true });
 }
 
-export async function DELETE(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function DELETE(_request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
+  if (identity.role !== 'admin' && identity.role !== 'student-affair') {
+    return NextResponse.json({ message: 'Forbidden' }, { status: 403 });
+  }
   const { id } = await params;
-
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  const { data: event } = await supabase.from('events').select('created_by').eq('id', id).single();
-  const canDelete =
-    identity.role === 'admin' ||
-    identity.role === 'student-affair' ||
-    event?.created_by === identity.email;
-  if (!canDelete) return NextResponse.json({ message: 'Not allowed' }, { status: 403 });
-
-  const { error } = await supabase.from('events').delete().eq('id', id);
-  if (error) return NextResponse.json({ message: error.message }, { status: 500 });
+  await collection<EventRow>(COL.events).deleteOne({ _id: id });
+  emitToAll(RT.eventDeleted, { id });
   return NextResponse.json({ ok: true });
 }

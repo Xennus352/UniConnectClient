@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { X, Heart, UserRound } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
 import { useUniversityPeople } from './useUniversityPeople';
 
 interface LikersModalProps {
@@ -18,7 +17,6 @@ interface LikerRow {
 }
 
 export default function LikersModal({ open, onClose, postId, me }: LikersModalProps) {
-  const supabase = useSupabase();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [likers, setLikers] = useState<LikerRow[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -26,19 +24,19 @@ export default function LikersModal({ open, onClose, postId, me }: LikersModalPr
 
   useEffect(() => {
     let cancelled = false;
-    supabase
-      .from('post_likes')
-      .select('user_email, created_at')
-      .eq('post_id', postId)
-      .order('created_at', { ascending: false })
-      .limit(200)
-      .then(({ data, error }) => {
-        if (cancelled || error) return;
-        setLikers((data ?? []) as LikerRow[]);
+    fetch(`/api/posts/${postId}/like`, { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as { likers?: LikerRow[] };
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setLikers(data.likers ?? []);
         setLoading(false);
-      });
+      })
+      .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [supabase, postId]);
+  }, [postId]);
 
   useEffect(() => {
     const el = dialogRef.current;

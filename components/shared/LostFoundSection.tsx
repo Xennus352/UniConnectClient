@@ -4,14 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Search, X, Image as ImageIcon, Send } from 'lucide-react';
 import { toast } from 'sonner';
 import FeedPost from './FeedPost';
-import { useSupabase } from '@/utils/supabase/client';
-import { useLostFoundPosts } from '@/lib/supabase/hooks';
+import { useLostFoundPosts } from '@/lib/hooks';
 
 const PRESET_LOCATIONS = ['Library', 'CS Building', 'Cafeteria'];
 
 export default function LostFoundSection() {
-  const supabase = useSupabase();
-  const { posts, loading, hasError, refresh } = useLostFoundPosts(supabase);
+  const { posts, loading, hasError, refresh } = useLostFoundPosts();
 
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
@@ -54,7 +52,8 @@ export default function LostFoundSection() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (posts ?? []).filter((p) => {
-      if (statusFilter !== 'All' && (p.item_status ?? '') !== statusFilter.toLowerCase()) return false;
+      const effectiveStatus = p.item_status === 'found' ? 'found' : 'lost';
+      if (statusFilter !== 'All' && statusFilter !== 'All Status' && effectiveStatus !== statusFilter.toLowerCase()) return false;
       if (locationFilter !== 'All Locations' && (p.item_location ?? '') !== locationFilter) return false;
       if (!q) return true;
       return (

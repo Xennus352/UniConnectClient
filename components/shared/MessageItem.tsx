@@ -12,23 +12,26 @@ interface MessageItemProps {
 export default function MessageItem({ initials, color, name, preview, time, unread }: MessageItemProps) {
   return (
     <div
-      className="flex items-center gap-3 px-[22px] py-3 cursor-pointer transition-all last:[border-bottom:none] hover:bg-[var(--divider-soft)]"
-      style={{ borderBottom: '1px solid var(--surface-soft)' }}
+      className="flex items-center gap-3 px-5 py-3 cursor-pointer transition-colors last:[border-bottom:none] row-hover-divider"
+      style={{ borderBottom: '1px solid var(--divider-soft)' }}
     >
       <div
-        className={`w-[38px] h-[38px] rounded-full bg-gradient-to-br ${color} flex items-center justify-center text-white font-bold shrink-0`}
-        style={{ fontSize: 12 }}
+        className={`w-9 h-9 rounded-full bg-gradient-to-br ${color} flex items-center justify-center text-white font-semibold shrink-0 text-[12px]`}
       >
         {initials}
       </div>
       <div className="flex-1 min-w-0">
-        <div className="flex items-center justify-between">
-          <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--accent)' }}>{name}</span>
-          <span style={{ fontSize: 11.5, color: 'var(--text-lighter)', fontWeight: 500 }}>{time}</span>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[13.5px] font-semibold tracking-[-0.01em] truncate" style={{ color: 'var(--text)' }}>
+            {name}
+          </span>
+          <span className="text-[11px] font-medium shrink-0 tabular-nums" style={{ color: 'var(--text-lighter)' }}>
+            {time}
+          </span>
         </div>
         <div
-          className="mt-[2px] whitespace-nowrap overflow-hidden"
-          style={{ fontSize: 13, color: 'var(--text-light)', textOverflow: 'ellipsis' }}
+          className="mt-0.5 text-[12.5px] truncate"
+          style={{ color: 'var(--text-light)' }}
         >
           {preview}
         </div>
@@ -36,7 +39,7 @@ export default function MessageItem({ initials, color, name, preview, time, unre
       {unread && (
         <div
           className="w-2 h-2 rounded-full shrink-0"
-          style={{ backgroundColor: 'var(--primary)', boxShadow: '0 0 6px rgba(35, 96, 138,0.3)' }}
+          style={{ backgroundColor: 'var(--primary)' }}
         />
       )}
     </div>

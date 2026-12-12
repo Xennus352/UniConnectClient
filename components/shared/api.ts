@@ -1,11 +1,22 @@
 'use client';
 
+import type {
+  SectionRoomRecord,
+  SectionRoomSource,
+  SectionRoomUpdate,
+} from '@/lib/section-rooms';
+
+export type { SectionRoomRecord, SectionRoomSource, SectionRoomUpdate };
+
 export interface LoginResult {
   role: string;
   email: string;
   name: string;
   path: string;
 }
+
+/** Gender recorded on the student profile. `null` = not specified. */
+export type StudentGender = 'MALE' | 'FEMALE';
 
 export interface StudentRecord {
   studentId: string;
@@ -24,6 +35,7 @@ export interface StudentRecord {
   phoneNo: string | null;
   address: string | null;
   batchYear: number | null;
+  gender: StudentGender | null;
 }
 
 export interface StaffRecord {
@@ -78,10 +90,15 @@ export interface ScheduleRecord {
   dayOfWeek: number;
   startSlotId: string;
   startPeriodNo: number;
+  /** Wall-clock start of the session (present on published schedules). */
+  startTime?: string;
   endSlotId: string;
   endPeriodNo: number;
+  /** Wall-clock end of the session (present on published schedules). */
+  endTime?: string;
   scheduleStatus: string;
   scheduleType: string;
+  meetingType?: MeetingType | null;
   // Room allocation (see docs/mongodb-schema.md §4).
   roomId?: string | null;
   roomNumber?: string | null;
@@ -131,10 +148,14 @@ export interface AcademicTermRecord {
   startDate: string | null;
   endDate: string | null;
   status: string;
+  /** Present for examination terms (midterm/final); null otherwise. */
+  examTypeId?: string | null;
+  /** The name of the exam type ("Midterm" / "Final"); null for regular terms. */
+  examTypeName?: string | null;
 }
 
-/** Room kinds — a LECTURE session belongs in a CLASS room, a LAB session in a LAB room. */
-export type RoomType = 'CLASS' | 'LAB';
+/** Room kinds — a LECTURE session belongs in a CLASS room, a LAB session in a LAB room, combined classes may use a THEATRE. */
+export type RoomType = 'CLASS' | 'LAB' | 'PRACTICAL_LAB' | 'LANGUAGE_LAB' | 'THEATRE';
 /** Campus buildings. */
 export type Building = 'MAIN' | 'NEW';
 
@@ -239,7 +260,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit & { timeoutMs
     ? AbortSignal.any([callerSignal, controller.signal])
     : controller.signal;
   try {
-    const res = await fetch(`/api/backend${path}`, {
+    const res = await fetch(path, {
       ...initRest,
       signal,
       headers: { 'Content-Type': 'application/json', ...(initRest.headers || {}) },
@@ -290,7 +311,7 @@ export async function uploadExcel<T = ImportResult>(path: string, file: File): P
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
   try {
-    const res = await fetch(`/api/backend${path}`, {
+    const res = await fetch(path, {
       method: 'POST',
       body: formData,
       signal: controller.signal,
@@ -454,13 +475,17 @@ export async function getRollCallHistory(
   semesterNo: number,
   sectionName: string,
   fromDate: string,
-  toDate: string
+  toDate: string,
+  options: { termId?: string | null; allTerms?: boolean } = {}
 ): Promise<RollCallHistoryResponse> {
+  const termId = options.termId ?? null;
   const qs = `courseCode=${encodeURIComponent(courseCode)}` +
     `&semesterNo=${semesterNo}` +
     `&sectionName=${encodeURIComponent(sectionName)}` +
     `&fromDate=${encodeURIComponent(fromDate)}` +
-    `&toDate=${encodeURIComponent(toDate)}`;
+    `&toDate=${encodeURIComponent(toDate)}` +
+    (termId ? `&termId=${encodeURIComponent(termId)}` : '') +
+    (options.allTerms ? '&scope=all' : '');
   const [resp, offset] = await Promise.all([
     apiFetch<RollCallHistoryResponse>(`/api/rollcall/history?${qs}`),
     rollCallClockOffset(),
@@ -506,8 +531,12 @@ export interface RollCallSchedule {
   courseCode: string;
   courseName: string;
   semesterNo: number | null;
+  /** Academic term the schedule belongs to (admin filter); null when unknown. */
+  termId: string | null;
   sectionNames: string[];
   sharedDelivery: boolean;
+  /** Major the course belongs to (joined from `courses`); null when unknown. */
+  majorCode: string | null;
   todaySessionId: string | null;
   todaySessionCompleted: boolean;
 }
@@ -545,9 +574,16 @@ export interface RollCallStudentsResponse {
   students: RollCallStudent[];
 }
 
-export async function getRollCallMySchedule(): Promise<RollCallSchedule[]> {
+/**
+ * Published roll-call schedules. `all: true` (admin only) returns every
+ * published schedule instead of the signed-in staff member's own timetable.
+ */
+export async function getRollCallMySchedule(
+  options: { all?: boolean } = {}
+): Promise<RollCallSchedule[]> {
+  const path = options.all ? '/api/rollcall/my-schedule?scope=all' : '/api/rollcall/my-schedule';
   const [list, offset] = await Promise.all([
-    apiFetch<RollCallSchedule[]>('/api/rollcall/my-schedule'),
+    apiFetch<RollCallSchedule[]>(path),
     rollCallClockOffset(),
   ]);
   if (!Array.isArray(list) || offset === 0) return list;
@@ -600,12 +636,14 @@ export type GenerationStatus = 'PENDING' | 'GENERATING' | 'COMPLETED' | 'FAILED'
 export type LobbyStatus = 'OPEN' | 'GENERATING' | 'COMPLETED' | 'CANCELLED';
 export type ScheduleStatus = 'PENDING' | 'CONFIRMED' | 'CANCELLED';
 export type ScheduleType = 'COURSE' | 'LMS' | 'ASSIGNMENT' | 'BREAK';
-export type MeetingType = 'LECTURE' | 'LAB';
+export type MeetingType = 'LECTURE' | 'LAB' | 'PRACTICAL' | 'LISTENING';
 export type AssignmentStatus = 'PENDING' | 'ACTIVE' | 'COMPLETED' | 'CANCELLED';
 
 export const MEETING_TYPE_LABELS: Record<MeetingType, string> = {
   LECTURE: 'Lecture',
   LAB: 'Lab',
+  PRACTICAL: 'Practical',
+  LISTENING: 'Listening',
 };
 
 export interface ScheduleResponse {
@@ -643,14 +681,43 @@ export interface GenerationSessionResponse {
   generationId: string;
   termId: string;
   academicYear: string;
-  generatedByStaffId: string;
+  /** ID of the user who initiated the generation.
+   * For HOD-led generations this is the staff profile _id (COL.staff).
+   * For admin-led generations this is the user account _id (COL.users).
+   * These are different ID spaces — never look this up in COL.staff without
+   * first checking generatedByRole. Never an empty string. */
+  generatedByStaffId: string | null;
+  /** Role of the initiator: 'hod' for HOD-led generations, 'admin' for
+   * system-admin-led generations. Determines which collection to query for
+   * display info: COL.staff for 'hod', COL.users for 'admin'. */
+  generatedByRole: 'admin' | 'hod' | null;
   generatedByStaffNo: string;
   status: GenerationStatus;
+  /** The exam type that drives this generation's scope (an exam term names
+   *  its own exam type; a base term does not). */
+  examTypeId?: string | null;
   startedAt: string | null;
   publishedAt: string | null;
   finishedAt: string | null;
   createdAt: string;
+  updatedAt?: string | null;
+  updatedByStaffId?: string | null;
+  updatedByRole?: 'admin' | 'hod' | null;
+  updatedByName?: string | null;
   failureReport: string | null;
+  /** PHASE_2G118 — read-only dispatch/progress projection for honest UI status. */
+  jobId?: string | null;
+  jobSequence?: number | null;
+  jobState?: string | null;
+  queuedAt?: string | null;
+  attemptStartedAt?: string | null;
+  expectedScheduleCount?: number | null;
+  persistedScheduleCount?: number | null;
+  persistenceStatus?: string | null;
+  lastError?: string | null;
+  /** PHASE 29 — canonical structural identity and structured novelty error code. */
+  structuralIdentity?: string | null;
+  noveltyErrorCode?: string | null;
 }
 
 export interface GenerationManageResponse {
@@ -698,6 +765,10 @@ export interface TimetableLobbyResponse {
   status: LobbyStatus;
   generationId: string | null;
   createdAt: string;
+  /** Who initiated the lobby (audit). Null for HOD-led lobbies where the leader is the initiator. */
+  initiatedByStaffId: string | null;
+  /** 'admin' or 'hod' — distinguishes admin-led from HOD-led generation. */
+  initiatedByRole: 'admin' | 'hod';
   members: TimetableLobbyMemberResponse[];
 }
 
@@ -707,6 +778,8 @@ export interface TimetableLockResponse {
   staffId: string | null;
   staffName: string | null;
   expiresAt: string | null;
+  /** True when the calling user holds the lock (server-computed). */
+  lockedByMe?: boolean;
 }
 
 export function lockIsFree(lock: TimetableLockResponse | null | undefined): boolean {
@@ -800,6 +873,44 @@ export interface SemesterSelection {
 export interface GenerateTimetableRequest {
   examTypeId: string;
   semesters: SemesterSelection[];
+  /**
+   * Only sent after the user has reviewed CMR warnings and explicitly chosen
+   * to continue. Never set for DEFINITE_INVALID results.
+   */
+  acknowledgeWarnings?: boolean;
+}
+
+export type CmrValidationSeverity = 'DEFINITE_INVALID' | 'WARNING';
+
+export interface CmrValidationIssue {
+  severity: CmrValidationSeverity;
+  code: string;
+  courseId: string;
+  courseCode: string;
+  sectionIds: string[];
+  meetingTypes: string[];
+  requirementIds: string[];
+  message: string;
+  impact: string;
+  suggestion: string;
+}
+
+export interface CmrValidationResult {
+  status: 'VALID' | 'WARNING' | 'INVALID';
+  issues: CmrValidationIssue[];
+  summary: {
+    errors: number;
+    warnings: number;
+    units: number;
+    courses: number;
+    sections: number;
+  };
+  checkedAt: string;
+}
+
+export interface ValidateTimetableCmrRequest {
+  examTypeId?: string;
+  semesters: SemesterSelection[];
 }
 
 export interface MeetingRequirementRequest {
@@ -816,6 +927,14 @@ export interface SwapScheduleRequest {
   force: boolean;
   /** The drop-cell occupant the client offered the swap against (optional hint). */
   targetScheduleId?: string;
+  /** Mandatory when force=true; stored in the audit log. */
+  forceReason?: string;
+  correlationId?: string;
+  /** Cell the user dragged from (client precondition; server rejects if row moved). */
+  sourceDay?: number;
+  sourcePeriod?: number;
+  /** Auto-generated per call when omitted; stable per user gesture. */
+  idempotencyKey?: string;
 }
 
 export interface SwapCellRequest {
@@ -827,6 +946,11 @@ export interface SwapCellRequest {
   force: boolean;
   /** The drop-cell occupant the client offered the swap against (optional hint). */
   targetScheduleId?: string;
+  /** Mandatory when force=true; stored in the audit log. */
+  forceReason?: string;
+  correlationId?: string;
+  /** Auto-generated per call when omitted; stable per user gesture. */
+  idempotencyKey?: string;
 }
 
 export interface DragStatusRequest {
@@ -834,6 +958,10 @@ export interface DragStatusRequest {
   scheduleId: string | null;
   day: number | null;
   period: number | null;
+  span?: number | null;
+  /** Per-gesture token echoed on the realtime event so the sender can ignore
+   * its own drag presence (server `staffId` is the user id, not the staff id). */
+  dragId?: string | null;
 }
 
 export interface CreateGenerationRequest {
@@ -860,6 +988,15 @@ function queryString(params: Record<string, string | number | boolean | undefine
 
 export function getCurrentStaff(): Promise<StaffRecord> {
   return apiFetch('/api/staff/me');
+}
+
+/**
+ * Like `getCurrentStaff`, but a missing staff profile is a normal result
+ * (`null`) rather than a 404. Used by admin surfaces where a pure admin has no
+ * staff record and the browser should not log a failed request.
+ */
+export function getCurrentStaffOptional(): Promise<StaffRecord | null> {
+  return apiFetch('/api/staff/me?optional=1');
 }
 
 export function getStaff(): Promise<StaffRecord[]> {
@@ -1152,6 +1289,21 @@ export function deleteRoom(roomId: string): Promise<void> {
   return apiFetch(`/api/rooms/${roomId}`, { method: 'DELETE' });
 }
 
+// ---------- Section Home Rooms ----------
+
+/**
+ * Complete (semester, section) → home CLASS room mapping. Rows without an
+ * explicit override are resolved deterministically and marked `source:
+ * 'DEFAULT'`; `source: 'MISSING'` means the building has no classroom left.
+ */
+export function getSectionRooms(): Promise<SectionRoomRecord[]> {
+  return apiFetch('/api/section-rooms');
+}
+
+export function updateSectionRoom(request: SectionRoomUpdate): Promise<SectionRoomRecord> {
+  return apiFetch('/api/section-rooms', { method: 'PUT', body: JSON.stringify(request) });
+}
+
 // ---------- Meeting requirements ----------
 
 export function getMeetingRequirements(params?: {
@@ -1215,6 +1367,16 @@ export function addTeachingGroupMembers(
   });
 }
 
+export function updateTeachingGroup(
+  groupId: string,
+  assignmentIds: string[]
+): Promise<TeachingGroupResponse> {
+  return apiFetch(`/api/teaching-groups/${groupId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ assignmentIds }),
+  });
+}
+
 // ---------- Teaching assignments ----------
 
 export function getTeachingAssignments(params?: {
@@ -1243,6 +1405,16 @@ export function deleteTeachingAssignment(assignmentId: string): Promise<void> {
   return apiFetch(`/api/teaching-assignments/${assignmentId}`, { method: 'DELETE' });
 }
 
+export function updateTeachingAssignment(
+  assignmentId: string,
+  payload: { staffId?: string; assignmentStatus?: AssignmentStatus },
+): Promise<TeachingAssignmentResponse> {
+  return apiFetch(`/api/teaching-assignments/${assignmentId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
 // ---------- Exam types ----------
 
 export function getExamTypes(): Promise<ExamTypeResponse[]> {
@@ -1261,6 +1433,13 @@ export function getGenerationManage(termId?: string): Promise<GenerationManageRe
 
 export function getGenerationScope(termId: string, examTypeId?: string): Promise<GenerationScopeSemester[]> {
   return apiFetch(`/api/generations/scope${queryString({ termId, examTypeId })}`);
+}
+
+/** The scope a generation was actually generated with (its frozen scope). */
+export function getGenerationScopeForGeneration(
+  generationId: string
+): Promise<GenerationScopeSemester[]> {
+  return apiFetch(`/api/generations/scope${queryString({ generationId })}`);
 }
 
 export function getGeneration(generationId: string): Promise<GenerationSessionResponse> {
@@ -1284,11 +1463,23 @@ export function generateTimetable(
   });
 }
 
+/** Authoritative pre-solver CMR validation. Read-only. */
+export function validateTimetableCmr(
+  generationId: string,
+  request: ValidateTimetableCmrRequest,
+): Promise<CmrValidationResult> {
+  return apiFetch(`/api/generations/${generationId}/validate`, {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
+}
+
 // Prepare (or reuse) the backend snapshot owned by generationId when an HOD
 // enters the shared workspace. Uses the long timeout because the first prepare
 // loads the term-wide source data from the database (can take tens of seconds).
+// POSTs to /snapshot (consolidated GET+POST route; see P37-01 repair).
 export function prepareSnapshot(generationId: string): Promise<GenerationSnapshotResponse> {
-  return apiFetch(`/api/generations/${generationId}/snapshot/prepare`, {
+  return apiFetch(`/api/generations/${generationId}/snapshot`, {
     method: 'POST',
     timeoutMs: GENERATION_TIMEOUT_MS,
   });
@@ -1323,17 +1514,23 @@ export function publishDragStatus(generationId: string, request: DragStatusReque
   });
 }
 
+/** Stable id for a single user gesture; used as the idempotency key. */
+const newIdempotencyKey = (): string =>
+  typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+
 export function swapSchedules(generationId: string, request: SwapScheduleRequest): Promise<SwapScheduleResponse> {
   return apiFetch(`/api/generations/${generationId}/swap`, {
     method: 'POST',
-    body: JSON.stringify(request),
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey(), ...request }),
   });
 }
 
 export function swapCellSchedules(generationId: string, request: SwapCellRequest): Promise<SwapScheduleResponse> {
   return apiFetch(`/api/generations/${generationId}/swap-cell`, {
     method: 'POST',
-    body: JSON.stringify(request),
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey(), ...request }),
   });
 }
 
@@ -1355,13 +1552,16 @@ export interface CreateScheduleRequest {
 export function createSchedule(request: CreateScheduleRequest): Promise<ScheduleResponse> {
   return apiFetch('/api/schedules', {
     method: 'POST',
-    body: JSON.stringify(request),
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey(), ...request }),
   });
 }
 
 /** Permanently remove a schedule from a draft generation. Refused for PUBLISHED drafts. */
 export function deleteSchedule(scheduleId: string): Promise<void> {
-  return apiFetch(`/api/schedules/${scheduleId}`, { method: 'DELETE' });
+  return apiFetch(`/api/schedules/${scheduleId}`, {
+    method: 'DELETE',
+    headers: { 'Idempotency-Key': newIdempotencyKey() },
+  });
 }
 
 // Broadcasts a lobby-scoped TIMETABLE_EDIT_STARTED so every joined HOD browser

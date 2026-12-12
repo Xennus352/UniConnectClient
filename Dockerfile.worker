@@ -1,0 +1,14 @@
+# UniConnect — generation worker daemon image.
+FROM node:24-alpine
+
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1
+
+COPY package.json package-lock.json ./
+RUN npm install --no-audit --no-fund
+
+COPY . .
+
+ENV NODE_ENV=production
+
+CMD ["./node_modules/.bin/tsx", "scripts/generation-worker.ts"]

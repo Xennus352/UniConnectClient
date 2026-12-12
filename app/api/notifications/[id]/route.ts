@@ -1,21 +1,31 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { unauth, notFound } from '@/lib/route-helpers';
+import { emitToUser } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import type { Notification } from '@/lib/types';
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
+type Ctx = { params: Promise<{ id: string }> };
+
+/** Mark one of my notifications as read. */
+export async function PATCH(_request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
   const { id } = await params;
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  const { data, error } = await supabase
-    .from('notifications')
-    .update({ read: true })
-    .or(`and(recipient_email.ilike.${identity.email}),and(recipient_email.is.null,recipient_role.eq.${identity.role})`)
-    .eq('id', id)
-    .select()
-    .single();
-  if (error) return NextResponse.json({ message: error.message }, { status: 500 });
-  return NextResponse.json({ ok: true, notification: data });
+
+  const notifications = collection<Notification>(COL.notifications);
+  const doc = await notifications.findOne({ _id: id });
+  if (!doc) return notFound('Notification not found');
+
+  const isMine =
+    doc.recipient_email === identity.email ||
+    (doc.recipient_email === null && doc.recipient_role === identity.role);
+  if (!isMine) return NextResponse.json({ message: 'Forbidden' }, { status: 403 });
+
+  await notifications.updateOne({ _id: id }, { $set: { read: true } });
+  const updated = { ...doc, read: true };
+  emitToUser(identity.email, RT.notificationRead, updated);
+  return NextResponse.json({ ok: true, notification: updated });
 }

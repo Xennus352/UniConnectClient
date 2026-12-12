@@ -1,10 +1,12 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
-
-const GROUP_META_EMAIL = '__GROUP__';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { withId, unauth } from '@/lib/route-helpers';
+import { emitToUsers } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import { GROUP_META_EMAIL } from '@/lib/social';
+import type { Conversation, ParticipantMeta } from '@/lib/types';
 
 interface GroupParticipant {
   email: string;
@@ -12,12 +14,9 @@ interface GroupParticipant {
   initials: string;
 }
 
-// Create or open a conversation. A NEW 1:1 conversation starts as `pending`
-// (a message request); existing ones return their current status. Group
-// conversations are created `active` immediately with no message request.
 export async function POST(request: Request) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
   const body = (await request.json().catch(() => ({}))) as {
     type?: 'direct' | 'group';
     otherEmail?: string;
@@ -26,8 +25,7 @@ export async function POST(request: Request) {
     groupName?: string;
     participants?: GroupParticipant[];
   };
-
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
+  const convs = collection<Conversation>(COL.conversations);
   const now = Date.now();
 
   if (body.type === 'group') {
@@ -45,32 +43,37 @@ export async function POST(request: Request) {
     if (emails.length < 1) return NextResponse.json({ message: 'Select at least one member' }, { status: 400 });
 
     const participant_ids = [identity.email, ...emails].sort();
-    const memberMeta: GroupParticipant[] = [];
+    const memberMeta: ParticipantMeta[] = [];
     for (const p of participants) {
       const email = (p.email ?? '').toLowerCase();
       if (!email || !emails.includes(email)) continue;
       if (memberMeta.some((m) => m.email === email)) continue;
-      memberMeta.push({ email, name: p.name || email.split('@')[0], initials: p.initials || email.slice(0, 2).toUpperCase() });
+      memberMeta.push({
+        email,
+        name: p.name || email.split('@')[0],
+        initials: p.initials || email.slice(0, 2).toUpperCase(),
+      });
     }
-    const participant_meta = [
+    const participant_meta: ParticipantMeta[] = [
       { email: GROUP_META_EMAIL, name, initials: name.slice(0, 2).toUpperCase() },
       { email: identity.email, name: identity.name, initials: identity.initials },
       ...memberMeta,
     ];
 
-    const { data: conv, error } = await supabase
-      .from('conversations')
-      .insert({
-        participant_ids,
-        status: 'active',
-        requested_by: identity.email,
-        participant_meta,
-        created_at: now,
-        last_message_at: now,
-      })
-      .select()
-      .single();
-    if (error || !conv) return NextResponse.json({ message: error?.message || 'Create failed' }, { status: 500 });
+    const conv = withId<Omit<Conversation, '_id' | 'id'>>({
+      participant_ids,
+      status: 'active',
+      requested_by: identity.email,
+      blocked_by: null,
+      participant_meta,
+      preview: null,
+      unread_map: {},
+      hidden_map: {},
+      created_at: now,
+      last_message_at: now,
+    });
+    await convs.insertOne(conv);
+    emitToUsers(conv.participant_ids, RT.conversationNew, conv);
     return NextResponse.json({ conversationId: conv.id, status: 'active' }, { status: 201 });
   }
 
@@ -78,45 +81,49 @@ export async function POST(request: Request) {
   if (!otherEmail || otherEmail.toLowerCase() === identity.email.toLowerCase()) {
     return NextResponse.json({ message: 'Invalid participant' }, { status: 400 });
   }
+  const oe = otherEmail.toLowerCase();
 
-  const participant_ids = [identity.email, otherEmail].sort();
+  const existing = await convs.findOne({
+    participant_ids: { $all: [identity.email, oe] },
+    $expr: { $eq: [{ $size: '$participant_ids' }, 2] },
+  });
 
-  const { data: existing, error: qErr } = await supabase
-    .from('conversations')
-    .select('*')
-    .contains('participant_ids', participant_ids)
-    .maybeSingle();
-  // `.contains` matches either direction; verify both participants match:
-  const match = (existing &&
-    existing.participant_ids.length === 2 &&
-    existing.participant_ids.includes(identity.email) &&
-    existing.participant_ids.includes(otherEmail)) ? existing : null;
-
-  const meta = [
+  const meta: ParticipantMeta[] = [
     { email: identity.email, name: identity.name, initials: identity.initials },
-    { email: otherEmail, name: otherName || otherEmail.split('@')[0], initials: otherInitials || otherEmail.slice(0, 2).toUpperCase() },
+    { email: oe, name: otherName || oe.split('@')[0], initials: otherInitials || oe.slice(0, 2).toUpperCase() },
   ];
 
-  if (match) {
-    await supabase
-      .from('conversations')
-      .update({ last_message_at: now, participant_meta: meta })
-      .eq('id', match.id);
-    return NextResponse.json({ conversationId: match.id, status: match.status });
+  if (existing) {
+    await convs.updateOne(
+      { _id: existing.id },
+      { $set: { last_message_at: now, participant_meta: meta, status: existing.status === 'blocked' ? existing.status : existing.status } }
+    );
+    return NextResponse.json({ conversationId: existing.id, status: existing.status });
   }
 
-  const { data: conv, error } = await supabase
-    .from('conversations')
-    .insert({
-      participant_ids,
-      status: 'pending',
-      requested_by: identity.email,
-      participant_meta: meta,
-      created_at: now,
-      last_message_at: now,
-    })
-    .select()
-    .single();
-  if (error || !conv) return NextResponse.json({ message: error?.message || 'Create failed' }, { status: 500 });
+  const conv = withId<Omit<Conversation, '_id' | 'id'>>({
+    participant_ids: [identity.email, oe].sort(),
+    status: 'pending',
+    requested_by: identity.email,
+    blocked_by: null,
+    participant_meta: meta,
+    preview: null,
+    unread_map: {},
+    hidden_map: {},
+    created_at: now,
+    last_message_at: now,
+  });
+  await convs.insertOne(conv);
+  emitToUsers(conv.participant_ids, RT.conversationNew, conv);
   return NextResponse.json({ conversationId: conv.id, status: conv.status }, { status: 201 });
+}
+
+export async function GET() {
+  const identity = await getSessionIdentity();
+  if (!identity) return unauth();
+  const rows = await collection<Conversation>(COL.conversations)
+    .find({ participant_ids: identity.email })
+    .sort({ last_message_at: -1 })
+    .toArray();
+  return NextResponse.json(rows);
 }

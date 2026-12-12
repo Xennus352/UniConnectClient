@@ -3,16 +3,15 @@
 import { useMemo, useState, useEffect } from 'react';
 import Link from 'next/link';
 import { ShieldCheck, Check, X, Trash2, Loader2, AlertTriangle, ImageOff } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
-import { usePostImageDownload } from '@/lib/supabase/usePostImage';
+import { usePostImageDownload } from '@/lib/usePostImage';
 import PostImageDownload from './PostImageDownload';
 import ImageLightbox from './ImageLightbox';
-import { usePendingPosts } from '@/lib/supabase/hooks';
+import { usePendingPosts } from '@/lib/hooks';
 import { toast } from 'sonner';
 import PostTag from './PostTag';
-import type { Database } from '@/utils/supabase/types';
+import type { Post } from '@/lib/types';
 
-type PostRow = Database['public']['Tables']['posts']['Row'];
+type PostRow = Post;
 
 function timeAgo(ts: number): string {
   const diff = Date.now() - ts;
@@ -79,8 +78,7 @@ const isLostFound = (p: PostRow) =>
   );
 
 export default function PendingPostApprovals({ viewAllHref }: { viewAllHref?: string }) {
-  const supabase = useSupabase();
-  const { pending, loading, removePending, refresh } = usePendingPosts(supabase);
+  const { pending, loading, removePending, refresh } = usePendingPosts();
   const [tab, setTab] = useState('All Pending');
   const [rejectPost, setRejectPost] = useState<PostRow | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -159,24 +157,61 @@ export default function PendingPostApprovals({ viewAllHref }: { viewAllHref?: st
 
   return (
     <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '18px 22px', borderBottom: '1px solid var(--surface)', gap: 10, flexWrap: 'wrap' }}>
-        <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
-          <ShieldCheck size={16} /> Pending Post Approvals
+      <div
+        className="flex items-center justify-between px-5 py-4 gap-3 flex-wrap"
+        style={{ borderBottom: '1px solid var(--divider)' }}
+      >
+        <div className="text-[15px] font-semibold tracking-[-0.015em] flex items-center gap-2.5" style={{ color: 'var(--text)' }}>
+          <span
+            className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0"
+            style={{ background: 'var(--tag-announcement-bg)', color: 'var(--primary)', border: '1px solid var(--glass-border)' }}
+          >
+            <ShieldCheck size={16} />
+          </span>
+          <span>Pending Post Approvals</span>
           {!loading && pendingCount > 0 && (
-            <span className="badge badge-warning badge-sm">{pendingCount} Pending</span>
+            <span className="badge badge-warning badge-sm rounded-full">{pendingCount} Pending</span>
           )}
         </div>
         {viewAllHref && (
-          <Link href={viewAllHref} style={{ fontSize: 13, color: 'var(--primary)', cursor: 'pointer', fontWeight: 600, textDecoration: 'none' }}>View All →</Link>
+          <Link
+            href={viewAllHref}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[12px] font-semibold transition-colors"
+            style={{
+              background: 'var(--surface-soft)',
+              color: 'var(--primary)',
+              border: '1px solid var(--glass-border)',
+              textDecoration: 'none',
+            }}
+          >
+            View All →
+          </Link>
         )}
       </div>
 
-      <div style={{ display: 'flex', gap: 4, padding: '0 22px', borderBottom: '1px solid var(--surface)' }}>
-        {TABS.map((t) => (
-          <button key={t} onClick={() => setTab(t)} style={{ padding: '12px 16px', fontSize: 13, fontWeight: 600, color: tab === t ? 'var(--primary)' : 'var(--text-light)', cursor: 'pointer', borderBottom: tab === t ? '2.5px solid var(--primary)' : '2.5px solid transparent', background: 'none', borderTop: 'none', borderLeft: 'none', borderRight: 'none' }}>
-            {t}
-          </button>
-        ))}
+      <div className="px-5 py-3" style={{ borderBottom: '1px solid var(--divider-soft)' }}>
+        <div
+          className="inline-flex items-center gap-1 p-1 rounded-[14px]"
+          style={{ background: 'var(--surface-soft)', border: '1px solid var(--glass-border)' }}
+        >
+          {TABS.map((t) => {
+            const active = tab === t;
+            return (
+              <button
+                key={t}
+                onClick={() => setTab(t)}
+                className="px-3.5 py-1.5 rounded-[10px] text-[12.5px] font-semibold transition-all cursor-pointer border-none"
+                style={{
+                  background: active ? 'var(--primary)' : 'transparent',
+                  color: active ? '#ffffff' : 'var(--text-light)',
+                  boxShadow: active ? '0 3px 10px color-mix(in srgb, var(--primary) 30%, transparent)' : 'none',
+                }}
+              >
+                {t}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {loading && (

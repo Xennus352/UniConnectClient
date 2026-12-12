@@ -1,0 +1,25 @@
+# UniConnect — Vercel container image (web + REST API + Socket.IO in one process).
+FROM node:24-alpine
+
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1
+
+COPY package.json package-lock.json ./
+RUN npm install --no-audit --no-fund
+
+COPY . .
+
+# Build-time placeholders only: the production values arrive as runtime env vars.
+RUN MONGODB_URI='mongodb://build:build@127.0.0.1:27017/uniconnect?authSource=admin' \
+    MONGODB_DB='uniconnect' \
+    SESSION_SECRET='build-only-placeholder' \
+    npm run build
+
+ENV NODE_ENV=production \
+    PORT=80 \
+    UPLOAD_DIR=/tmp/uploads
+
+EXPOSE 80
+
+# Seed media ships in the image; new uploads land in the writable /tmp scratch space.
+CMD ["sh", "-c", "mkdir -p /tmp/uploads && cp -r /app/uploads/. /tmp/uploads/ 2>/dev/null || true; exec node server.mjs --production"]

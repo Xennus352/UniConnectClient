@@ -1,9 +1,8 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { ShieldCheck, Check, X } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
-import { uniqueChannelName } from '@/lib/supabase/hooks';
+import { useRealtime } from '@/lib/realtime/client';
 import { toast } from 'sonner';
 import PostTag from './PostTag';
 
@@ -34,32 +33,35 @@ type PostRow = {
 };
 
 export default function ModerationSection() {
-  const supabase = useSupabase();
   const [pending, setPending] = useState<PostRow[] | null>(null);
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [note, setNote] = useState('');
 
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch('/api/posts?status=pending&limit=50', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const rows = (await res.json()) as (Omit<PostRow, 'tags'> & { tags?: PostRow['tags'] | null })[];
+      setPending(rows.map((row) => ({ ...row, tags: row.tags ?? [] })));
+    } catch {
+      setPending([]);
+    }
+  }, []);
+
   useEffect(() => {
-    const load = async () => {
-      const { data, error } = await supabase
-        .from('posts')
-        .select('*')
-        .eq('status', 'pending_review')
-        .order('created_at', { ascending: false });
-      if (error) setPending([]);
-      else setPending((data ?? []).map((row) => ({ ...row, tags: (row.tags as PostRow['tags'] | null) ?? [] })));
-    };
-    load();
-    const ch = supabase
-      .channel(uniqueChannelName('public:posts:moderation'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, (payload) => {
-        const row = payload.new as { status: string; created_at: number } | undefined;
-        load();
-        void row;
-      })
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [supabase]);
+    void load();
+  }, [load]);
+
+  // Re-fetch the queue whenever a post is created, moderated or removed.
+  useRealtime<PostRow>('post:new', (row) => {
+    if (row?.id) void load();
+  });
+  useRealtime<PostRow>('post:updated', (row) => {
+    if (row?.id) void load();
+  });
+  useRealtime<{ id: string }>('post:deleted', ({ id }) => {
+    if (id) void load();
+  });
 
   const handleApprove = async (postId: string, authorName: string) => {
     const res = await fetch(`/api/posts/${postId}`, {

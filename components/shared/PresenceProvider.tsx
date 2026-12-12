@@ -2,7 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { useSupabase } from '@/utils/supabase/client';
+import { getSocket, useRealtime } from '@/lib/realtime/client';
 import { useSession } from './session';
 
 export interface PresenceEntry {
@@ -36,47 +36,45 @@ function persistLastSeen(ts: number) {
   }
 }
 
+/**
+ * Live presence comes from the Socket.IO connection: the server tracks one
+ * socket per user and broadcasts `presence:sync` on connect plus
+ * `presence:update` transitions. Offline entries keep their last-seen
+ * timestamp (also refreshable per user through GET /api/presence).
+ */
 export function PresenceProvider({ children }: { children: ReactNode }) {
-  const supabase = useSupabase();
   const { user } = useSession();
   const me = user?.email ?? '';
   const [presence, setPresence] = useState<Record<string, PresenceEntry>>({});
 
+  useRealtime<{ online: string[]; me?: { email: string } }>('presence:sync', (payload) => {
+    if (!payload) return;
+    const onlineSet = new Set(payload.online ?? []);
+    const now = Date.now();
+    setPresence((prev) => {
+      const next: Record<string, PresenceEntry> = {};
+      for (const email of onlineSet) next[email] = { online: true, last_seen: now };
+      for (const [email, entry] of Object.entries(prev)) {
+        if (next[email]) continue;
+        next[email] = { online: false, last_seen: entry.last_seen };
+      }
+      return next;
+    });
+  });
+
+  useRealtime<{ email: string; online: boolean; last_seen: number }>('presence:update', (payload) => {
+    if (!payload?.email) return;
+    setPresence((prev) => ({
+      ...prev,
+      [payload.email]: { online: payload.online, last_seen: payload.last_seen ?? prev[payload.email]?.last_seen ?? Date.now() },
+    }));
+  });
+
   useEffect(() => {
     if (!me) return;
-    const ch = supabase.channel('global-app-presence', { config: { presence: { key: me } } });
-
-    ch
-      .on('presence', { event: 'sync' }, () => {
-        const state = ch.presenceState() as Record<string, { email?: string; last_seen?: number }[]>;
-        const live: Record<string, PresenceEntry> = {};
-        Object.entries(state).forEach(([key, entries]) => {
-          const last = entries[entries.length - 1];
-          live[key] = { online: true, last_seen: last?.last_seen ?? Date.now() };
-        });
-        setPresence((prev) => {
-          const next: Record<string, PresenceEntry> = { ...live };
-          for (const [email, entry] of Object.entries(prev)) {
-            if (email === me) continue;
-            if (!(email in next)) next[email] = { online: false, last_seen: entry.last_seen };
-          }
-          return next;
-        });
-      })
-      .subscribe(async (status) => {
-        if (status === 'SUBSCRIBED') {
-          const ts = Date.now();
-          await ch.track({ email: me, online: true, last_seen: ts }).catch(() => {});
-          fetch('/api/presence', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ last_seen: ts }),
-          }).catch(() => {});
-        }
-      });
-
+    const socket = getSocket();
     const heartbeat = setInterval(() => {
-      ch.track({ email: me, online: true, last_seen: Date.now() }).catch(() => {});
+      if (socket.connected) socket.emit('presence:heartbeat');
     }, HEARTBEAT_MS);
 
     const onPageHide = (e: BeforeUnloadEvent | PageTransitionEvent) => {
@@ -91,10 +89,9 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onPageHide);
       clearInterval(heartbeat);
-      ch.untrack().catch(() => {});
-      supabase.removeChannel(ch);
+      persistLastSeen(Date.now());
     };
-  }, [supabase, me]);
+  }, [me]);
 
   const getPresence = useCallback(
     (email: string): PresenceEntry => presence[email] ?? { online: false, last_seen: 0 },

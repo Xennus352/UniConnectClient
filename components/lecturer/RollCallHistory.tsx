@@ -2,17 +2,27 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { History, CalendarCheck, Users, Layers, AlertTriangle, Trash2 } from 'lucide-react';
+import { History, CalendarCheck, Users, Layers, AlertTriangle, Trash2, Download } from 'lucide-react';
 import { toast } from 'sonner';
+import ExportPreviewModal from '@/components/shared/ExportPreviewModal';
+import { buildWorkbook, downloadWorkbook, loadSpreadsheet } from '@/components/shared/excelExport';
+import {
+  buildRollCallHistoryExportModel,
+  rollCallHistoryExportFileName,
+  rollCallHistoryExportSheetEntries,
+} from '@/components/shared/rollcallExport';
 import {
   getRollCallMySchedule,
   getRollCallHistory,
+  getTerms,
   updateAttendance,
   deleteRollCallSession,
   type RollCallSchedule,
   type RollCallHistoryResponse,
   type RollCallHistoryCell,
+  type AcademicTermRecord,
 } from '@/components/shared/api';
+import { semestersOfTermIn, termLabelOf } from '@/components/shared/terms';
 
 function monthBounds(ym: string): { from: string; to: string } {
   const [y, m] = ym.split('-').map(Number);
@@ -21,11 +31,16 @@ function monthBounds(ym: string): { from: string; to: string } {
   return { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
 }
 
-export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
+export function RollCallHistorySection({ seedScheduleId, seedMonth, scope = 'own', takeRollCallHref }: {
   /** Preselected context when opened via in-page tabs (post-submit deep link). */
   seedScheduleId?: string;
   seedMonth?: string;
+  /** `all` = admin mode: every published schedule of every major. */
+  scope?: 'own' | 'all';
+  /** Where the "Take Roll Call" shortcut points (defaults to the lecturer page). */
+  takeRollCallHref?: string;
 } = {}) {
+  const scopeAll = scope === 'all';
   // Context resolution: explicit tab seeds win over URL deep links
   // (?scheduleId=..&month=YYYY-MM), both resolved lazily on first render.
   const initial = useMemo(() => {
@@ -39,7 +54,10 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
     };
   }, [seedScheduleId, seedMonth]);
   const [schedules, setSchedules] = useState<RollCallSchedule[] | null>(null);
-  const [scheduleId, setScheduleId] = useState(initial.sid);
+  const [scheduleId] = useState(initial.sid);
+  const [selMajor, setSelMajor] = useState('');
+  const [selTerm, setSelTerm] = useState('');
+  const [terms, setTerms] = useState<AcademicTermRecord[]>([]);
   const [selCourse, setSelCourse] = useState('');
   const [selSem, setSelSem] = useState('');
   const [selSection, setSelSection] = useState('');
@@ -50,6 +68,8 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
   const [detail, setDetail] = useState<{ cell: RollCallHistoryCell; student: string; date: string } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ sessionId: string; label: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [exportPreviewOpen, setExportPreviewOpen] = useState(false);
+  const [exportingHistory, setExportingHistory] = useState(false);
 
   const confirmDeleteSession = async () => {
     if (!pendingDelete) return;
@@ -58,7 +78,7 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
       await deleteRollCallSession(pendingDelete.sessionId);
       toast.success('Roll Call deleted successfully.');
       setPendingDelete(null);
-      load(effCourse, parseInt(effSem) || 0, effSection, month);
+      load(effCourse, parseInt(effSem) || 0, effSection, month, effTerm);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Delete failed');
     } finally {
@@ -68,30 +88,67 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
 
   useEffect(() => {
     let alive = true;
-    getRollCallMySchedule()
+    getRollCallMySchedule({ all: scopeAll })
       .then((list) => { if (alive) setSchedules(list); })
       .catch((e) => { if (alive) setError(e instanceof Error ? e.message : 'Failed to load schedule'); });
     return () => { alive = false; };
-  }, []);
+  }, [scopeAll]);
 
-  // ---- Course / Semester / Section cascade (built ONLY from the lecturer's
-  // own authorized published schedules; resolving back to the schedule id is
-  // what the authorized backend endpoint consumes) ----
-  const courses = useMemo(
-    () => [...new Set((schedules ?? []).map((s) => s.courseCode))].sort(),
+  // The academic terms are only needed for the admin filter labels.
+  useEffect(() => {
+    if (!scopeAll) return;
+    let alive = true;
+    getTerms()
+      .then((list) => { if (alive) setTerms(list); })
+      .catch(() => { /* the filter falls back to the raw term id */ });
+    return () => { alive = false; };
+  }, [scopeAll]);
+
+  // ---- Course / Semester / Section cascade (built ONLY from the published
+  // schedules the caller is authorized to read; resolving back to the schedule
+  // id is what the authorized backend endpoint consumes) ----
+  const majorCodes = useMemo(
+    () => [...new Set((schedules ?? [])
+      .map((s) => s.majorCode)
+      .filter((m): m is string => !!m))].sort(),
     [schedules]);
+  const termOptions = useMemo(() => {
+    // Every academic term is offered — a term without a published timetable
+    // simply has no rows (its semester rule still applies to the filter).
+    const ids = new Set<string>();
+    for (const s of schedules ?? []) if (s.termId) ids.add(s.termId);
+    for (const t of terms) ids.add(t.termId);
+    return [...ids].sort();
+  }, [schedules, terms]);
+  const visibleSchedules = useMemo<RollCallSchedule[]>(() => {
+    let list = schedules ?? [];
+    if (scopeAll && selMajor) list = list.filter((s) => s.majorCode === selMajor);
+    if (scopeAll && selTerm) list = list.filter((s) => (s.termId ?? '') === selTerm);
+    return list;
+  }, [schedules, scopeAll, selMajor, selTerm]);
+
+  /** Human label of an academic term id ("term-midterm-2026-2027"). */
+  const termLabel = (termId: string) => termLabelOf(termId, terms);
+  const courses = useMemo(
+    () => [...new Set(visibleSchedules.map((s) => s.courseCode))].sort(),
+    [visibleSchedules]);
   // Sanitized selections derive from raw picks so shrinking option sets can
   // never leave an invalid combination — no setState-in-effect needed.
   const effCourse = courses.includes(selCourse) ? selCourse : (courses[0] ?? '');
-  const semesters = useMemo(
-    () => [...new Set((schedules ?? [])
-      .filter((s) => !effCourse || s.courseCode === effCourse)
-      .map((s) => String(s.semesterNo ?? '?')))].sort(),
-    [schedules, effCourse]);
+  // The Semester filter follows the picked Term: a Midterm term offers the
+  // odd semesters (1, 3, 5, 7), a Final term the even ones (2, 4, 6, 8).
+  const courseSemesterNos = [...new Set(visibleSchedules
+    .filter((s) => !effCourse || s.courseCode === effCourse)
+    .map((s) => s.semesterNo)
+    .filter((n): n is number => typeof n === 'number'))].sort((a, b) => a - b);
+  const semesters = selTerm
+    ? semestersOfTermIn(terms.find((t) => t.termId === selTerm) ?? null, courseSemesterNos)
+      .map((no) => String(no))
+    : courseSemesterNos.map((no) => String(no));
   const effSem = semesters.includes(selSem) ? selSem : (semesters[0] ?? '');
-  const sectionOptions = useMemo(() => {
+  const sectionOptions = (() => {
     const names = new Map<string, string>(); // name -> composite schedule key
-    for (const s of (schedules ?? [])) {
+    for (const s of visibleSchedules) {
       if (effCourse && s.courseCode !== effCourse) continue;
       if (effSem && String(s.semesterNo ?? '?') !== effSem) continue;
       for (const n of s.sectionNames) {
@@ -100,45 +157,91 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
       }
     }
     return [...names.entries()].map(([name]) => ({ name }));
-  }, [schedules, effCourse, effSem]);
+  })();
   const effSection = sectionOptions.some((o) => o.name === selSection)
     ? selSection
     : (sectionOptions[0]?.name ?? '');
+  // The term the cohort is looked up in ('' = every published term).
+  const effTerm = termOptions.includes(selTerm) ? selTerm : '';
+
+  const historyExportModel =
+    exportPreviewOpen && data
+      ? buildRollCallHistoryExportModel({
+          courseCode: data.schedule.courseCode ?? '',
+          courseName: data.schedule.courseName ?? '',
+          semesterNo: data.schedule.semesterNo ?? null,
+          sectionLabel: effSection || data.schedule.sectionNames.join('+'),
+          month,
+          exportedAt: new Date().toISOString(),
+          sessions: data.sessions,
+          students: data.students,
+        })
+      : null;
+
+  const historyExportFileName = data
+    ? rollCallHistoryExportFileName(data.schedule.courseCode ?? 'course', effSection || data.schedule.sectionNames.join('+'), month)
+    : '';
+
+  const handleConfirmHistoryExport = async () => {
+    if (!historyExportModel || !data || exportingHistory) return;
+    setExportingHistory(true);
+    try {
+      const XLSX = await loadSpreadsheet();
+      const workbook = buildWorkbook(XLSX, rollCallHistoryExportSheetEntries(historyExportModel), {
+        Title: `Roll Call History — ${data.schedule.courseCode} (${month})`,
+        Subject: 'Roll Call per-day history and attendance totals',
+        Author: 'UniConnect',
+        CreatedDate: new Date(),
+      });
+      downloadWorkbook(XLSX, workbook, historyExportFileName);
+      setExportPreviewOpen(false);
+      toast.success(`Exported ${historyExportFileName}`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Excel export failed');
+    } finally {
+      setExportingHistory(false);
+    }
+  };
 
   // The cascade (Course → Semester → Section) identifies the logical cohort.
   // The backend resolves ALL matching published schedules internally.
-  const resolvedScheduleId = useMemo(() => {
+  const resolvedScheduleId = (() => {
     if (initial.sid && !schedules) return initial.sid;
     const match = (schedules ?? []).find((s) =>
       (!effCourse || s.courseCode === effCourse) &&
       (!effSem || String(s.semesterNo ?? '?') === effSem) &&
       (!effSection || s.sectionNames.includes(effSection)));
     return match?.scheduleId ?? scheduleId;
-  }, [schedules, effCourse, effSem, effSection, initial.sid, scheduleId]);
+  })();
 
-  const load = useCallback(async (cc: string, sem: number, sec: string, ym: string) => {
+  const load = useCallback(async (cc: string, sem: number, sec: string, ym: string, term?: string | null) => {
     if (!cc || !ym) return;
     setLoading(true); setError(null);
     try {
       const { from, to } = monthBounds(ym);
-      setData(await getRollCallHistory(cc, sem, sec, from, to));
+      setData(await getRollCallHistory(cc, sem, sec, from, to, {
+        termId: term ?? null,
+        // The admin view spans every published term; a lecturer stays on the
+        // timetable that is currently live.
+        allTerms: scopeAll && !term,
+      }));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load history');
       setData(null);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [scopeAll]);
 
   // Auto-reload whenever the cascade resolves a context or month changes.
   const lastLoadKey = useRef<string | null>(null);
   useEffect(() => {
     if (!schedules || !effCourse || !effSem) return;
-    const key = effCourse + '|' + effSem + '|' + effSection + '|' + month;
+    const key = effCourse + '|' + effSem + '|' + effSection + '|' + month + '|' + effTerm;
     if (lastLoadKey.current === key) return;
     lastLoadKey.current = key;
-    load(effCourse, parseInt(effSem) || 0, effSection, month);
-  }, [schedules, effCourse, effSem, effSection, month, load]);
+    load(effCourse, parseInt(effSem) || 0, effSection, month, effTerm);
+  }, [schedules, effCourse, effSem, effSection, month, effTerm, load]);
 
   const slotTime = (slotId: string | null): string | null => {
     if (!slotId || !data) return null;
@@ -162,7 +265,7 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
       );
       toast.success('Attendance updated');
       setDetail(null);
-      load(effCourse, parseInt(effSem) || 0, effSection, month);
+      load(effCourse, parseInt(effSem) || 0, effSection, month, effTerm);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Update failed');
     }
@@ -179,19 +282,51 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
             Previously submitted attendance &middot; latest published timetable
           </div>
         </div>
-        <Link href="/lecturer/roll-call" className="btn btn-ghost btn-sm" style={{ border: '1.5px solid var(--surface-border)' }}>
-          <CalendarCheck size={14} /> Take Roll Call
-        </Link>
+        <div className="flex items-center gap-2 flex-wrap">
+          {data && data.students.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setExportPreviewOpen(true)}
+              className="btn btn-sm gap-1.5 border-none text-white cursor-pointer"
+              style={{ background: '#059669', fontWeight: 700 }}
+            >
+              <Download size={14} /> Preview &amp; Export Excel
+            </button>
+          )}
+          <Link href={takeRollCallHref ?? '/lecturer/roll-call'} className="btn btn-ghost btn-sm" style={{ border: '1.5px solid var(--surface-border)' }}>
+            <CalendarCheck size={14} /> Take Roll Call
+          </Link>
+        </div>
       </div>
 
-      {/* Filters: Course -> Semester -> Section (only authorized values) */}
+      {/* Filters: Major / Term (admin) -> Course -> Semester -> Section */}
       <div className="flex items-end gap-3 flex-wrap mb-4">
+        {scopeAll && (
+          <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 4 }}>
+            Major
+            <select value={selMajor} onChange={(e) => { setSelMajor(e.target.value); setSelCourse(''); setSelSection(''); }}
+              className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 140 }}>
+              <option value="">All majors</option>
+              {majorCodes.map((code) => <option key={code} value={code}>{code}</option>)}
+            </select>
+          </label>
+        )}
+        {scopeAll && (
+          <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 4 }}>
+            Term
+            <select value={selTerm} onChange={(e) => { setSelTerm(e.target.value); setSelCourse(''); setSelSection(''); }}
+              className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 170 }}>
+              <option value="">All terms</option>
+              {termOptions.map((id) => <option key={id} value={id}>{termLabel(id)}</option>)}
+            </select>
+          </label>
+        )}
         <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 4 }}>
           Course
           <select value={selCourse} onChange={(e) => { setSelCourse(e.target.value); setSelSection(''); }}
             className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 160 }}>
             {!schedules && <option>Loading…</option>}
-            {schedules && schedules.length === 0 && <option value="">No assigned courses available</option>}
+            {schedules && courses.length === 0 && <option value="">{scopeAll ? 'No published courses available' : 'No assigned courses available'}</option>}
             {courses.map((code) => <option key={code} value={code}>{code}</option>)}
           </select>
         </label>
@@ -215,7 +350,7 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)}
             className="btn btn-ghost btn-sm" style={{ border: '1.5px solid var(--surface-border)' }} />
         </label>
-        <button onClick={() => load(effCourse, parseInt(effSem) || 0, effSection, month)} disabled={!effCourse}
+        <button onClick={() => load(effCourse, parseInt(effSem) || 0, effSection, month, effTerm)} disabled={!effCourse}
           className="btn btn-primary btn-sm cursor-pointer" style={{ opacity: resolvedScheduleId ? 1 : 0.5 }}>
           View
         </button>
@@ -230,7 +365,9 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
       {loading && <div style={{ fontSize: 13, color: 'var(--text-light)' }}>Loading history…</div>}
 
       {!loading && !error && schedules && schedules.length === 0 && (
-        <div style={{ padding: '24px 0', fontSize: 13, color: 'var(--text-light)' }}>No assigned courses available.</div>
+        <div style={{ padding: '24px 0', fontSize: 13, color: 'var(--text-light)' }}>
+          {scopeAll ? 'No published courses available.' : 'No assigned courses available.'}
+        </div>
       )}
 
       {!loading && data && data.sessions.length === 0 && (
@@ -273,13 +410,13 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
                   {data.sessions.map((s) => (
                     <th key={s.sessionId}>
                       <div>{new Date(s.sessionDate + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'short' })}</div>
-                      <div>{new Date(s.sessionDate).toLocaleDateString('en-US', { month: 'short', day: '2-digit' })}</div>
+                      <div>{new Date(s.sessionDate + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: '2-digit' })}</div>
                       <div style={{ fontWeight: 400 }}>{s.startTime.slice(0, 5)}–{s.endTime.slice(0, 5)}</div>
                       <div style={{ fontWeight: 400 }}>{s.scheduledPeriods} period{s.scheduledPeriods > 1 ? 's' : ''}</div>
                       <button
                         onClick={() => setPendingDelete({
                           sessionId: s.sessionId,
-                          label: `${data.schedule.courseCode} on ${new Date(s.sessionDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`,
+                          label: `${data.schedule.courseCode} on ${new Date(s.sessionDate + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`,
                         })}
                         title="Delete this Roll Call session and all its attendance"
                         className="cursor-pointer inline-flex items-center gap-1 mt-1"
@@ -338,9 +475,53 @@ export function RollCallHistorySection({ seedScheduleId, seedMonth }: {
                     </td>
                   </tr>
                 ))}
+                {/* Per-Day Present / Absent Summary Footer Row */}
+                {data.sessions.length > 0 && (
+                  <tr style={{ fontSize: 11, fontWeight: 700, background: 'var(--divider)' }}>
+                    <td style={{ position: 'sticky', left: 0, background: 'var(--divider)' }}>
+                      Daily Total (P / A)
+                    </td>
+                    {data.sessions.map((s) => {
+                      const pCnt = data.students.filter(
+                        (st) => st.attendance.find((c) => c.sessionId === s.sessionId)?.status === 'PRESENT',
+                      ).length;
+                      const aCnt = data.students.filter(
+                        (st) => st.attendance.find((c) => c.sessionId === s.sessionId)?.status === 'ABSENT',
+                      ).length;
+                      return (
+                        <td key={s.sessionId}>
+                          <span style={{ color: '#16a34a' }}>P: {pCnt}</span>
+                          {' / '}
+                          <span style={{ color: 'var(--danger)' }}>A: {aCnt}</span>
+                        </td>
+                      );
+                    })}
+                    <td>
+                      {(() => {
+                        const totAtt = data.students.reduce((a, st) => a + st.totalAttendedPeriods, 0);
+                        const totSch = data.students.reduce((a, st) => a + st.totalScheduledPeriods, 0);
+                        const pct = totSch > 0 ? Math.round((totAtt / totSch) * 1000) / 10 : 0;
+                        return `${totAtt}/${totSch} (${pct.toFixed(1)}%)`;
+                      })()}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
+
+          {exportPreviewOpen && historyExportModel && (
+            <ExportPreviewModal
+              title="Roll Call History Export Preview"
+              subtitle={`${data.schedule.courseCode} — ${effSection || data.schedule.sectionNames.join('+')} · ${month}`}
+              fileName={historyExportFileName}
+              sheets={rollCallHistoryExportSheetEntries(historyExportModel)}
+              footerNote={`${data.sessions.length} session${data.sessions.length === 1 ? '' : 's'} · ${data.students.length} student${data.students.length === 1 ? '' : 's'}`}
+              exporting={exportingHistory}
+              onCancel={() => !exportingHistory && setExportPreviewOpen(false)}
+              onConfirm={() => void handleConfirmHistoryExport()}
+            />
+          )}
         </>
       )}
 

@@ -14,6 +14,7 @@ import {
   type MeetingRequirementRow,
 } from '@/lib/curriculum';
 import type { MeetingRequirementResponse } from '@/components/shared/api';
+import { nextCmrId, isDuplicateKeyError, serialiseCourseWrites } from '@/lib/cmr-id';
 
 /** MeetingRequirementResponse[] — optional filters: unitId, semesterId. */
 export async function GET(request: Request) {
@@ -61,30 +62,59 @@ export async function POST(request: Request) {
   const guard = await requireHodOrAdmin(identity, course.unitId);
   if (!guard.ok) return NextResponse.json({ message: guard.message }, { status: 403 });
 
-  const requirements = collection<MeetingRequirementRow>(COL.courseMeetingRequirements);
-  const existing = await requirements.findOne({ courseId, meetingType: parsed.value.meetingType });
-  if (existing) {
-    return NextResponse.json(
-      { message: `Course ${course.courseCode} already has a ${parsed.value.meetingType} requirement` },
-      { status: 409 }
-    );
-  }
+  return await serialiseCourseWrites(courseId, async () => {
+    const requirements = collection<MeetingRequirementRow>(COL.courseMeetingRequirements);
 
   const added = parsed.value.sessionsPerWeek * parsed.value.periodsPerSession;
-  const current = await totalWeeklyPeriods(courseId);
-  if (current + added > MAX_WEEKLY_PERIODS) {
-    return NextResponse.json({ message: overBudgetMessage(course.courseCode) }, { status: 400 });
+  // ID safety: MongoDB applies a primary-key uniqueness constraint to `_id`.
+  // A naive read-then-insert sequence can give two concurrent requests the same
+  // candidate. We therefore insert with the first free ordinal and retry when
+  // the unique `_id` index rejects the insert (error code 11000). The next
+  // retry re-reads the rows already allocated. The weekly-period budget below is
+  // re-evaluated on every retry.
+  //
+  // Note: the budget check itself is read-then-check; the current MongoDB
+  // connection shape does not provide a transactional update that is guaranteed
+  // to be available, so simultaneous writes are not serialised. Deployments that
+  // require strict four-period atomicity must run these operations in a session
+  // transaction or serialize them outside of this route.
+  let doc: MeetingRequirementRow | null = null;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const currentTotal = await totalWeeklyPeriods(courseId);
+    if (currentTotal + added > MAX_WEEKLY_PERIODS) {
+      return NextResponse.json({ message: overBudgetMessage(course.courseCode) }, { status: 400 });
+    }
+
+    const usedIds = (
+      await requirements
+        .find({ courseCode: course.courseCode, meetingType: parsed.value.meetingType }, { projection: { _id: 1 } })
+        .toArray()
+    ).map((row) => String(row._id));
+    const candidateId = nextCmrId(usedIds, course.courseCode, parsed.value.meetingType);
+
+    doc = {
+      _id: candidateId,
+      courseId,
+      courseCode: course.courseCode,
+      meetingType: parsed.value.meetingType,
+      sessionsPerWeek: parsed.value.sessionsPerWeek,
+      periodsPerSession: parsed.value.periodsPerSession,
+    };
+
+    try {
+      await requirements.insertOne(doc);
+      break;
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) throw error;
+      // Another request allocated the same ordinal first. Re-read and retry.
+      doc = null;
+    }
   }
 
-  const doc: MeetingRequirementRow = {
-    // Deterministic id (`cmr-<courseCode>-<type>`) matching the seed.
-    _id: `cmr-${course.courseCode}-${parsed.value.meetingType}`,
-    courseId,
-    courseCode: course.courseCode,
-    meetingType: parsed.value.meetingType,
-    sessionsPerWeek: parsed.value.sessionsPerWeek,
-    periodsPerSession: parsed.value.periodsPerSession,
-  };
-  await requirements.insertOne(doc);
+  if (!doc) {
+    return NextResponse.json({ message: 'Unable to allocate a meeting requirement ID' }, { status: 503 });
+  }
+
   return NextResponse.json<MeetingRequirementResponse>(requirementToDto(doc), { status: 201 });
+  });
 }

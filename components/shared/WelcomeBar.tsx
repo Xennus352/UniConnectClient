@@ -15,8 +15,8 @@ function getGreeting(): string {
   return 'Good night';
 }
 
-function formatTime(): string {
-  return new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+function formatTime(d: Date): string {
+  return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 }
 
 export default function WelcomeBar({ name, subtitle }: WelcomeBarProps) {
@@ -30,41 +30,49 @@ export default function WelcomeBar({ name, subtitle }: WelcomeBarProps) {
   const day = now.getDate();
   const month = now.toLocaleString('default', { month: 'long' });
   const year = now.getFullYear();
-  const time = formatTime();
+  const time = formatTime(now);
   const greeting = getGreeting();
 
   return (
-<div
-      className="relative overflow-hidden flex items-center justify-between flex-col sm:flex-row p-6 lg:p-8 mb-5 bg-base-100 backdrop-blur-2xl"
+    <div
+      className="liquid-glass-elevated relative overflow-hidden flex items-start sm:items-center justify-between flex-col sm:flex-row gap-4 p-6 lg:p-7 mb-6"
       style={{
         borderRadius: 'var(--radius-xl)',
-        border: '1px solid var(--surface-border)',
         color: 'var(--text)',
-        boxShadow: 'var(--shadow-sm), inset 0 1px 0 var(--surface-soft)',
       }}
     >
       <div
-        style={{
-          position: 'absolute',
-          inset: 0,
-          background: 'linear-gradient(135deg, rgba(40, 114, 161,0.1) 0%, rgba(42,122,170,0.05) 50%, transparent 100%)',
-          borderRadius: 'var(--radius-xl)',
-          pointerEvents: 'none',
-        }}
+        className="pointer-events-none absolute inset-0 opacity-65"
+        style={{ background: 'var(--glass-highlight)' }}
       />
       <div className="relative z-10">
-        <h1 style={{ fontSize: 26, fontWeight: 700, letterSpacing: '-0.5px', margin: 0 }}>
-          {greeting}, {name}!
+        <div
+          className="text-[11px] font-semibold uppercase tracking-[0.09em] mb-1.5"
+          style={{ color: 'var(--primary)' }}
+        >
+          University of Computer Studies (Taungoo)
+        </div>
+        <h1 className="text-[24px] sm:text-[28px] font-semibold tracking-[-0.03em] leading-tight m-0">
+          {greeting}, {name}
         </h1>
         {subtitle && (
-          <p style={{ marginTop: 6, opacity: 0.85, fontSize: 14, fontWeight: 400 }}>
+          <p className="mt-1.5 text-[14px] font-normal" style={{ color: 'var(--text-light)' }}>
             {subtitle}
           </p>
         )}
       </div>
-      <div className="relative z-10 text-right">
-        <div style={{ fontSize: 36, fontWeight: 800, lineHeight: 1 }}>{day}</div>
-        <div style={{ fontSize: 13, opacity: 0.8, fontWeight: 500, marginTop: 4 }}>
+
+      <div
+        className="relative z-10 sm:text-right shrink-0 px-4 py-2.5 rounded-[16px]"
+        style={{
+          background: 'var(--surface-soft)',
+          border: '1px solid var(--glass-border)',
+        }}
+      >
+        <div className="text-[30px] font-semibold leading-none tracking-[-0.04em] tabular-nums">
+          {day}
+        </div>
+        <div className="text-[12px] font-medium mt-1.5 tabular-nums" style={{ color: 'var(--text-light)' }}>
           {month} {year} &middot; {time}
         </div>
       </div>

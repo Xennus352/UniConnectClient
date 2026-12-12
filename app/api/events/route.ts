@@ -1,14 +1,18 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { withId, unauth, isMediaUrl } from '@/lib/route-helpers';
+import { emitToAll } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import { notify } from '@/lib/social';
+import type { EventRow } from '@/lib/types';
 
 const CATEGORIES = ['Sports', 'Academic', 'Cultural', 'Other'];
 
 export async function POST(request: Request) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
   if (identity.role !== 'admin' && identity.role !== 'student-affair') {
     return NextResponse.json({ message: 'Only admins and student affairs can create events' }, { status: 403 });
   }
@@ -24,53 +28,74 @@ export async function POST(request: Request) {
     visibility?: unknown;
   } | null;
 
-  const title = typeof body?.title === 'string' ? body.title.trim() : '';
-  const eventDate = typeof body?.eventDate === 'number' && Number.isFinite(body.eventDate) ? body.eventDate : null;
-  if (!title) return NextResponse.json({ message: 'Event title is required' }, { status: 400 });
-  if (!eventDate) return NextResponse.json({ message: 'Event date is required' }, { status: 400 });
+  const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 120) : '';
+  if (!title) return NextResponse.json({ message: 'Title is required' }, { status: 400 });
 
-  const description = typeof body?.description === 'string' ? body.description.trim() : null;
-  const location = typeof body?.location === 'string' ? body.location.trim() : null;
+  const description = typeof body?.description === 'string' ? body.description.trim().slice(0, 2000) : null;
+  const location = typeof body?.location === 'string' ? body.location.trim().slice(0, 120) : null;
+  const eventDate = Number(body?.eventDate);
+  if (!Number.isFinite(eventDate) || eventDate <= 0) {
+    return NextResponse.json({ message: 'Invalid event date' }, { status: 400 });
+  }
+
   const category = typeof body?.category === 'string' && CATEGORIES.includes(body.category) ? body.category : 'Other';
-  const maxAttendees =
-    typeof body?.maxAttendees === 'number' && Number.isFinite(body.maxAttendees) && body.maxAttendees > 0
-      ? Math.floor(body.maxAttendees)
-      : null;
-  const imageUrl =
-    typeof body?.imageUrl === 'string' && body.imageUrl.trim().startsWith('https://')
-      ? body.imageUrl.trim().slice(0, 2048)
-      : null;
+  const maxAttendees = body?.maxAttendees === null || body?.maxAttendees === undefined ? null : Number(body.maxAttendees);
+  if (maxAttendees !== null && (!Number.isFinite(maxAttendees) || maxAttendees < 1 || !Number.isInteger(maxAttendees))) {
+    return NextResponse.json({ message: 'Invalid max attendees' }, { status: 400 });
+  }
+  const imageUrl = isMediaUrl(typeof body?.imageUrl === 'string' ? body.imageUrl.trim() : '')
+    ? (body?.imageUrl as string).trim().slice(0, 2048)
+    : null;
   const visibility = body?.visibility === 'private' ? 'private' : 'public';
 
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
   const now = Date.now();
-
-  const { data: event, error } = await supabase
-    .from('events')
-    .insert({
-      title,
-      description,
-      location,
-      event_date: eventDate,
-      category,
-      max_attendees: maxAttendees,
-      image_url: imageUrl,
-      visibility,
-      created_by: identity.email,
-      created_by_name: identity.name,
-      created_at: now,
-    })
-    .select()
-    .single();
-
-  if (error || !event) return NextResponse.json({ message: error?.message || 'Insert failed' }, { status: 500 });
-
-  await supabase.from('notifications').insert({
-    recipient_role: 'student',
-    type: 'event',
-    message: `New event: ${title}`,
+  const event = withId<Omit<EventRow, '_id' | 'id'>>({
+    title,
+    description,
+    location,
+    event_date: eventDate,
+    category,
+    max_attendees: maxAttendees,
+    image_url: imageUrl,
+    visibility,
+    created_by: identity.email,
+    created_by_name: identity.name,
     created_at: now,
   });
+  await collection<EventRow>(COL.events).insertOne(event);
+  emitToAll(RT.eventNew, event);
+
+  await notify([
+    {
+      recipient_role: visibility === 'private' ? 'admin' : 'student',
+      recipient_email: null,
+      type: 'event',
+      message: `New event: ${title}`,
+      post_id: null,
+      conversation_id: null,
+      activity_id: null,
+      actor_email: identity.email,
+      actor_name: identity.name,
+      read: false,
+      created_at: now,
+    },
+  ]);
 
   return NextResponse.json({ event }, { status: 201 });
+}
+
+export async function GET() {
+  const identity = await getSessionIdentity();
+  if (!identity) return unauth();
+
+  // Visibility is derived from the server-side session — never from a query
+  // parameter the client controls. Private events are an admin / student-affair
+  // audience; everyone else sees public events only.
+  const filter: Record<string, unknown> = {};
+  if (identity.role !== 'admin' && identity.role !== 'student-affair') {
+    filter.visibility = 'public';
+  }
+
+  const rows = await collection<EventRow>(COL.events).find(filter).sort({ event_date: 1 }).limit(200).toArray();
+  return NextResponse.json(rows);
 }

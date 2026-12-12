@@ -1,58 +1,91 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { withId, unauth } from '@/lib/route-helpers';
+import { emitToAll } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import { insertNotification } from '@/lib/social';
+import type { Post } from '@/lib/types';
 
-export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+type Ctx = { params: Promise<{ id: string }> };
+
+interface PostLike {
+  _id: string;
+  id: string;
+  post_id: string;
+  user_email: string;
+  created_at: number;
+}
+
+/** Like rows for a post (feed / likers modal), newest first. */
+export async function GET(_request: Request, { params }: Ctx) {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
+  if (!identity) return unauth();
+  const { id } = await params;
+
+  const likers = await collection<PostLike>(COL.postLikes)
+    .find({ post_id: id })
+    .sort({ created_at: -1 })
+    .limit(500)
+    .toArray();
+
+  return NextResponse.json({
+    likes: likers.length,
+    liked: likers.some((l) => l.user_email.toLowerCase() === identity.email.toLowerCase()),
+    likers,
+  });
+}
+
+/** Toggle like. */
+export async function POST(_request: Request, { params }: Ctx) {
+  const identity = await getSessionIdentity();
+  if (!identity) return unauth();
   const { id } = await params;
   if (!id) return NextResponse.json({ message: 'Missing post id' }, { status: 400 });
 
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
+  const posts = collection<Post>(COL.posts);
+  const post = await posts.findOne({ _id: id });
+  if (!post) return NextResponse.json({ message: 'Post not found' }, { status: 404 });
 
-  const { data: post, error: pErr } = await supabase
-    .from('posts')
-    .select('author_email, likes_count')
-    .eq('id', id)
-    .single();
-  if (pErr || !post) return NextResponse.json({ message: pErr?.message || 'Post not found' }, { status: 404 });
+  const likes = collection<PostLike>(COL.postLikes);
+  const existing = await likes.findOne({ post_id: id, user_email: identity.email });
 
-  const { data: existing, error: dupErr } = await supabase
-    .from('post_likes')
-    .select('id')
-    .eq('post_id', id)
-    .eq('user_email', identity.email)
-    .maybeSingle();
-  if (dupErr) return NextResponse.json({ message: dupErr.message }, { status: 500 });
-
+  let liked: boolean;
   if (existing) {
-    await supabase.from('post_likes').delete().eq('id', existing.id);
-    await supabase
-      .from('posts')
-      .update({ likes_count: Math.max((post.likes_count ?? 0) - 1, 0) })
-      .eq('id', id);
-    return NextResponse.json({ liked: false });
+    await likes.deleteOne({ _id: existing._id });
+    await posts.updateOne({ _id: id }, { $inc: { likes_count: -1 } });
+    await posts.updateOne({ _id: id, likes_count: { $lt: 0 } }, { $set: { likes_count: 0 } });
+    liked = false;
+  } else {
+    await likes.insertOne(withId({ post_id: id, user_email: identity.email, created_at: Date.now() }) as PostLike);
+    await posts.updateOne({ _id: id }, { $inc: { likes_count: 1 } });
+    liked = true;
+
+    if (post.author_email && post.author_email !== identity.email) {
+      await insertNotification({
+        recipient_email: post.author_email,
+        recipient_role: null,
+        type: 'like',
+        message: `${identity.name} liked your post`,
+        post_id: id,
+        conversation_id: null,
+        activity_id: null,
+        actor_email: identity.email,
+        actor_name: identity.name,
+        read: false,
+        created_at: Date.now(),
+      });
+    }
   }
 
-  await supabase.from('post_likes').insert({ post_id: id, user_email: identity.email, created_at: Date.now() });
-  await supabase
-    .from('posts')
-    .update({ likes_count: (post.likes_count ?? 0) + 1 })
-    .eq('id', id);
-
-  if (post.author_email && post.author_email !== identity.email) {
-    await supabase.from('notifications').insert({
-      recipient_email: post.author_email,
-      type: 'like',
-      message: `${identity.name} liked your post`,
-      post_id: id,
-      actor_email: identity.email,
-      actor_name: identity.name,
-      created_at: Date.now(),
-    });
-  }
-
-  return NextResponse.json({ liked: true });
+  const updated = await posts.findOne({ _id: id });
+  const payload = {
+    post_id: id,
+    liked,
+    likes_count: updated?.likes_count ?? 0,
+    user_email: identity.email,
+  };
+  emitToAll(RT.postLiked, payload);
+  return NextResponse.json({ liked, likes_count: payload.likes_count });
 }

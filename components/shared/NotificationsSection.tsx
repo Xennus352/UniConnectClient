@@ -3,10 +3,9 @@
 import { useState, useEffect } from 'react';
 import { Bell, Heart, MessageSquare, Share2, UserPlus, CalendarCheck, ShieldCheck, CheckCheck, FileText } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import { useSupabase } from '@/utils/supabase/client';
-import { useNotifications } from '@/lib/supabase/hooks';
+import { useNotifications } from '@/lib/hooks';
 import { useSession } from './session';
-import type { Notification } from '@/lib/supabase/hooks';
+import type { Notification } from '@/lib/hooks';
 
 const TYPE_META: Record<string, { icon: React.ReactNode; bg: string; color: string }> = {
   like: { icon: <Heart size={15} />, bg: 'rgba(248,113,113,0.12)', color: '#f87171' },
@@ -33,12 +32,11 @@ function timeAgo(ts: number): string {
 
 export default function NotificationsSection() {
   const { user: session } = useSession();
-  const supabase = useSupabase();
   const router = useRouter();
   const me = session?.email ?? '';
   const myRole = session?.role ?? '';
 
-  const { notifications, loading } = useNotifications(supabase, me, myRole);
+  const { notifications, loading } = useNotifications(me, myRole);
   const [localRead, setLocalRead] = useState<Set<string>>(new Set());
 
   useEffect(() => {
@@ -64,11 +62,10 @@ export default function NotificationsSection() {
   };
 
   const resolveConversationId = async (actorEmail: string): Promise<string | null> => {
-    const { data } = (await supabase
-      .from('conversations')
-      .select('*')
-      .contains('participant_ids', [me])) as unknown as { data: Array<{ id: string; participant_ids: string[] }> | null };
-    const conv = (data ?? []).find(
+    const rows = await fetch('/api/conversations', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : []))
+      .catch(() => []);
+    const conv = (rows as Array<{ id: string; participant_ids: string[] }>).find(
       (c) => (c.participant_ids ?? []).length === 2 && c.participant_ids.includes(actorEmail.toLowerCase()),
     );
     return conv?.id ?? null;

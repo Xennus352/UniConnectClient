@@ -9,6 +9,7 @@ import {
   findCourse,
   ASSIGNMENT_STATUSES,
   requireHodOrAdmin,
+  resolveBaseTermId,
   type TeachingAssignmentRow,
 } from '@/lib/curriculum';
 import type { AssignmentStatus, TeachingAssignmentResponse } from '@/components/shared/api';
@@ -20,10 +21,17 @@ export async function GET(request: Request) {
 
   const params = new URL(request.url).searchParams;
   const filter: Record<string, unknown> = {};
-  for (const key of ['termId', 'staffId', 'courseId', 'sectionId']) {
+  for (const key of ['staffId', 'courseId', 'sectionId']) {
     const value = params.get(key);
     if (value) filter[key] = value;
   }
+
+  const requestedTermId = params.get('termId');
+  // An exam term owns no teaching data of its own; the assignments live in
+  // the academic year's base term (the same fallback the generation input
+  // loader applies).
+  const termId = requestedTermId ? await resolveBaseTermId(requestedTermId) : null;
+  if (termId) filter.termId = termId;
 
   const rows = await collection<TeachingAssignmentRow>(COL.teachingAssignments).find(filter).toArray();
   const ctx = await loadJoinContext({
@@ -66,7 +74,15 @@ export async function POST(request: Request) {
   if (!guard.ok) return NextResponse.json({ message: guard.message }, { status: 403 });
 
   const assignments = collection<TeachingAssignmentRow>(COL.teachingAssignments);
-  const clash = await assignments.findOne({ termId, courseId, sectionId });
+  // A cancelled assignment no longer holds the course+section slot, so only
+  // active lifecycle rows block a new assignment. Different lecturers on the
+  // same section for different courses are always allowed.
+  const clash = await assignments.findOne({
+    termId,
+    courseId,
+    sectionId,
+    assignmentStatus: { $ne: 'CANCELLED' },
+  });
   if (clash) {
     return NextResponse.json(
       { message: 'This course is already assigned to a section for the term' },

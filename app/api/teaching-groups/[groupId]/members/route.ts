@@ -5,9 +5,11 @@ import { collection, COL } from '@/lib/mongo';
 import { unauth, badRequest, notFound } from '@/lib/route-helpers';
 import {
   findCourse,
+  groupMemberAssignmentIds,
   groupMemberFromAssignment,
   groupToDto,
   loadJoinContext,
+  normalizeGroupMembers,
   requireHodOrAdmin,
   type TeachingAssignmentRow,
   type TeachingGroupRow,
@@ -41,7 +43,15 @@ export async function POST(request: Request, { params }: Ctx) {
     : [];
   if (assignmentIds.length === 0) return badRequest('Provide at least one assignment to add');
 
-  const existing = group.members ?? [];
+  // Legacy groups keep the bare assignment id in `members[]`; resolve them
+  // first so the "already in this group" check and the rewrite below work on
+  // one shape.
+  const existingCtx = await loadJoinContext({
+    courseIds: [group.courseId],
+    assignmentIds: groupMemberAssignmentIds(group),
+    termIds: [group.termId],
+  });
+  const existing = normalizeGroupMembers(group, existingCtx);
   const existingIds = new Set(existing.map((m) => m.assignmentId));
   const assignments = await collection<TeachingAssignmentRow>(COL.teachingAssignments)
     .find({ _id: { $in: [...new Set(assignmentIds)] } })
@@ -63,9 +73,11 @@ export async function POST(request: Request, { params }: Ctx) {
     if (existingIds.has(id)) {
       return badRequest('Assignment is already in this combined class');
     }
+    // The legacy member shape stores the bare assignment id, so both forms
+    // have to be matched.
     const inAnother = await groups.countDocuments({
-      'members.assignmentId': id,
       _id: { $ne: groupId },
+      $or: [{ 'members.assignmentId': id }, { members: id }],
     });
     if (inAnother > 0) {
       return badRequest('Assignment is already part of another combined class');
@@ -74,8 +86,9 @@ export async function POST(request: Request, { params }: Ctx) {
 
   const ctx = await loadJoinContext({
     courseIds: [group.courseId],
-    staffIds: [...existing.map((m) => m.staffId), ...assignments.map((a) => a.staffId)],
-    sectionIds: [...existing.map((m) => m.sectionId), ...assignments.map((a) => a.sectionId)],
+    assignmentIds: [...existingIds, ...assignments.map((a) => a._id)],
+    staffIds: existing.map((m) => m.staffId),
+    sectionIds: existing.map((m) => m.sectionId),
     termIds: [group.termId],
   });
 
@@ -83,6 +96,8 @@ export async function POST(request: Request, { params }: Ctx) {
     groupMemberFromAssignment(byId.get(id)!, ctx)
   );
 
+  // Writing the members back in the current (object) shape also migrates a
+  // legacy group the first time it is edited.
   const members = [...existing, ...added].sort((a, b) =>
     a.sectionName.localeCompare(b.sectionName)
   );

@@ -26,6 +26,10 @@ export interface SessionIdentity {
   name: string;
   role: string;
   initials: string;
+  /** The authenticated user's _id (Mongo users collection). For STAFF roles this
+   * is the user account id, not the staff profile id. Use staff._id from
+   * requireHodOrAdmin() when you need the staff profile id for HOD-led actions. */
+  userId: string;
 }
 
 function secretKey(): Uint8Array {
@@ -51,7 +55,7 @@ export async function signSession(claims: SessionClaims): Promise<string> {
 export async function verifySession(token: string): Promise<SessionClaims | null> {
   try {
     const { payload } = await jwtVerify(token, secretKey(), { algorithms: ['HS256'] });
-    if (typeof payload.email !== 'string' || typeof payload.role !== 'string') return null;
+    if (typeof payload.email !== 'string' || typeof payload.role !== 'string' || typeof payload.userId !== 'string') return null;
     return {
       userId: typeof payload.userId === 'string' ? payload.userId : '',
       email: payload.email,
@@ -69,5 +73,6 @@ export function claimsToIdentity(claims: SessionClaims): SessionIdentity {
     name: claims.name,
     role: claims.role,
     initials: initialsOf(claims.name),
+    userId: claims.userId,
   };
 }

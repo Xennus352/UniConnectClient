@@ -4,12 +4,13 @@ import { getSessionIdentity } from '@/lib/auth';
 import { collection, COL } from '@/lib/mongo';
 import { unauth } from '@/lib/route-helpers';
 import { currentHod } from '@/lib/curriculum';
-import { generationToDto, loadStaffNos, type GenerationRow } from '@/lib/timetable';
+import { generationToDto, loadGenerationInitiatorInfo, type GenerationRow } from '@/lib/timetable';
 import type { GenerationManageResponse, GenerationSessionResponse } from '@/components/shared/api';
 
 interface TermRow {
   _id: string;
   academicYear?: number | string | null;
+  examTypeId?: string | null;
 }
 
 interface LobbyRow {
@@ -51,13 +52,13 @@ export async function GET(request: Request) {
         _id: lobby.generationId,
       });
       if (generation && generation.status !== 'PUBLISHED') {
-        const [staffNos, terms] = await Promise.all([
-          loadStaffNos([generation.generatedByStaffId]),
+        const [initiatorInfo, terms] = await Promise.all([
+          loadGenerationInitiatorInfo(generation),
           collection<TermRow>(COL.academicTerms).find({}).toArray(),
         ]);
         draft = generationToDto(
           generation,
-          staffNos.get(generation.generatedByStaffId) ?? '',
+          initiatorInfo,
           new Map(terms.map((t) => [t._id, t as TermRow]))
         );
       }

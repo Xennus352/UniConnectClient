@@ -1,8 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { useSupabase } from '@/utils/supabase/client';
-import { uniqueChannelName } from '@/lib/supabase/hooks';
+import { useRealtime } from '@/lib/realtime/client';
 import { useSession } from './session';
 import { toast } from 'sonner';
 import { Heart, MessageSquare, Share2, UserPlus, CalendarCheck, ShieldCheck, Mail, FileText } from 'lucide-react';
@@ -55,39 +54,39 @@ function destinationFor(n: ToastNotification, role: string): { path: string } | 
 }
 
 export default function RealtimeAlerts() {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const me = session?.email ?? '';
   const myRole = session?.role ?? '';
   const pathname = usePathname();
+  const pathnameRef = useRef(pathname);
+
+  useEffect(() => {
+    pathnameRef.current = pathname;
+  }, [pathname]);
 
   const seenRef = useRef<Set<string>>(new Set());
 
-  useEffect(() => {
-    if (!me) return;
-    const channel = supabase
-      .channel(uniqueChannelName('public:notifications:alerts'))
-       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, (payload) => {
-        const n = payload.new as ToastNotification;
-        const isMine = n.recipient_email === me || (myRole && n.recipient_role === myRole);
-        if (!isMine) return;
-        if (n.read) return;
-        const key = n.id;
-        if (seenRef.current.has(key)) return;
-        seenRef.current.add(key);
-        const dest = destinationFor(n, myRole);
-        if (dest && pathname === dest.path) return;
-        const meta = TYPE_META[n.type] ?? TYPE_META.event;
-        toast(n.message, {
-          icon: meta.icon,
-          action: dest
-            ? { label: 'View', onClick: () => { window.location.href = dest.path; } }
-            : undefined,
-        });
-      })
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
-  }, [supabase, me, myRole, pathname]);
+  useRealtime<ToastNotification>('notification:new', (n) => {
+    if (!me || !n?.id) return;
+    const isMine = n.recipient_email === me || (myRole && n.recipient_role === myRole);
+    if (!isMine || n.read) return;
+    if (seenRef.current.has(n.id)) return;
+    seenRef.current.add(n.id);
+    const dest = destinationFor(n, myRole);
+    if (dest && pathnameRef.current === dest.path) return;
+    const meta = TYPE_META[n.type] ?? TYPE_META.event;
+    toast(n.message, {
+      icon: meta.icon,
+      action: dest
+        ? {
+            label: 'View',
+            onClick: () => {
+              window.location.href = dest.path;
+            },
+          }
+        : undefined,
+    });
+  });
 
   return null;
 }

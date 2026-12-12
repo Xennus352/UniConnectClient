@@ -61,6 +61,8 @@ export interface StudentRow {
   sectionId?: string;
   sectionName?: string;
   termId?: string;
+  /** Gender recorded on the profile; null when not specified. */
+  gender?: 'MALE' | 'FEMALE' | null;
 }
 
 export async function getUserByEmail(email: string): Promise<UserRow | null> {
@@ -156,6 +158,7 @@ export function studentToDto(student: StudentRow, email: string, academicYear: n
     phoneNo: student.phoneNo ?? null,
     address: student.address ?? null,
     batchYear: student.batchYear ?? null,
+    gender: student.gender ?? null,
   };
 }
 

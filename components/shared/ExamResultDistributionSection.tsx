@@ -9,10 +9,13 @@ import {
   Archive, Trash2, History, Layers, Sparkles, Search, RotateCcw,
 } from 'lucide-react';
 import { apiFetch, type StudentRecord, type AcademicTermRecord } from './api';
+import { academicYearLabel } from './terms';
+import ConfirmDialog from '@/components/shared/ConfirmDialog';
 import { useUniversityData } from './useUniversityData';
 import { useUniversityRaw, clearUniversityRawCache } from './useUniversityPeople';
 import { toast } from 'sonner';
-import { useSupabase } from '@/utils/supabase/client';
+import { useRealtime } from '@/lib/realtime/client';
+import type { ExamResultBatchRow, ExamResultRow } from '@/lib/types';
 
 const ROLL_RE = /\((UCSTGO-\d+)\)\.pdf$/i;
 const MAX_FILE_SIZE = 15 * 1024 * 1024;
@@ -33,32 +36,6 @@ interface DistributeResult {
   error?: string;
 }
 
-interface ExamBatchRow {
-  id: string;
-  exam_type: string;
-  semester: string;
-  academic_year: string;
-  total_files: number;
-  status: string;
-  created_by: string | null;
-  created_at: number;
-}
-
-interface HistoryRow {
-  id: string;
-  user_id: string | null;
-  recipient_email: string;
-  roll_number: string;
-  year: string;
-  semester: string;
-  file_name: string;
-  file_url: string;
-  storage_path: string;
-  created_at: number;
-  batch_id: string | null;
-  student_name: string | null;
-}
-
 const initialsOf = (name: string) =>
   name.trim().split(/\s+/).slice(0, 2).map((w) => (w[0] || '').toUpperCase()).join('');
 
@@ -77,8 +54,6 @@ const EXAM_TYPES = ['Mid Term', 'Final Term'] as const;
 const HISTORY_SEMESTERS = Array.from({ length: 8 }, (_, i) => `Semester ${i + 1}`);
 const HISTORY_EXAM_TYPES = ['Mid Term', 'Final Term'];
 
-const escapeOrValue = (v: string): string => v.replace(/[\\%_]/g, '').replace(/,/g, '\\,');
-
 const statusBadge = (status: string) => {
   const s = status.toUpperCase();
   if (s === 'PUBLISHED') {
@@ -94,21 +69,21 @@ const statusBadge = (status: string) => {
 };
 
 export default function ExamResultDistributionSection() {
-  const supabase = useSupabase();
   const { students, loading: studentsLoading, refresh } = useUniversityRaw();
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
   const [parsedFiles, setParsedFiles] = useState<ParsedFile[]>([]);
   const [filter, setFilter] = useState<FilterId>('all');
   const [sending, setSending] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ExamResultBatchRow | null>(null);
   const [sentCount, setSentCount] = useState(0);
   const [lastResults, setLastResults] = useState<DistributeResult[] | null>(null);
   const [tab, setTab] = useState<TabId>('upload');
   const [filePage, setFilePage] = useState(1);
   const [resultPage, setResultPage] = useState(1);
 
-  const [batches, setBatches] = useState<ExamBatchRow[] | null>(null);
-  const [history, setHistory] = useState<HistoryRow[] | null>(null);
+  const [batches, setBatches] = useState<ExamResultBatchRow[] | null>(null);
+  const [history, setHistory] = useState<ExamResultRow[] | null>(null);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [historyPage, setHistoryPage] = useState(1);
   const [historyPageSize, setHistoryPageSize] = useState(10);
@@ -116,7 +91,7 @@ export default function ExamResultDistributionSection() {
   const [historySearch, setHistorySearch] = useState('');
   const [historySemester, setHistorySemester] = useState('ALL');
   const [historyExamType, setHistoryExamType] = useState('ALL');
-  const [viewer, setViewer] = useState<HistoryRow | null>(null);
+  const [viewer, setViewer] = useState<ExamResultRow | null>(null);
 
   const { data: terms } = useUniversityData<AcademicTermRecord[]>(
     useCallback(() => apiFetch<AcademicTermRecord[]>('/api/terms'), [])
@@ -124,33 +99,39 @@ export default function ExamResultDistributionSection() {
 
   const yearOptions = useMemo(() => {
     const years = [...new Set((terms ?? []).map((t) => t.academicYear))].sort((a, b) => b - a);
-    return years.length > 0 ? years.map((y) => String(y)) : ['2025-2026', '2024-2025'];
+    return years.length > 0 ? years.map((y) => academicYearLabel(y)) : ['2026-2027', '2025-2026'];
   }, [terms]);
 
   const [year, setYear] = useState<string>('');
   const [examType, setExamType] = useState<string>(EXAM_TYPES[0]);
 
-  const effectiveYear = year || yearOptions[0] || '2025-2026';
+  const effectiveYear = year || yearOptions[0] || '2026-2027';
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const { count } = await supabase
-        .from('exam_results')
-        .select('*', { count: 'exact', head: true });
-      if (!cancelled) setSentCount(count ?? 0);
+      let total = 0;
+      try {
+        const res = await fetch('/api/exam-results?limit=1');
+        if (res.ok) total = ((await res.json()) as { total?: number }).total ?? 0;
+      } catch {
+        total = 0;
+      }
+      if (!cancelled) setSentCount(total);
     })();
     return () => { cancelled = true; };
-  }, [supabase]);
+  }, []);
 
   const loadBatches = useCallback(async () => {
-    const { data } = await supabase
-      .from('exam_result_batches')
-      .select('id, exam_type, semester, academic_year, total_files, status, created_by, created_at')
-      .order('created_at', { ascending: false })
-      .limit(200);
-    if (data) setBatches(data as unknown as ExamBatchRow[]);
-  }, [supabase]);
+    try {
+      const res = await fetch('/api/exam-results/batches?limit=200');
+      if (!res.ok) return;
+      const data = (await res.json()) as ExamResultBatchRow[];
+      setBatches(data);
+    } catch {
+      /* keep the previously loaded batches on failure */
+    }
+  }, []);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- async fetch, setState only after await
@@ -160,85 +141,42 @@ export default function ExamResultDistributionSection() {
   const historyIdsRef = useRef<Set<string>>(new Set());
 
   const loadHistory = useCallback(async () => {
-    const batchFilter = historyBatch === 'all' ? null : historyBatch;
-    let query = supabase
-      .from('exam_results')
-      .select('id, user_id, recipient_email, roll_number, year, semester, file_name, file_url, storage_path, created_at, batch_id, student_name', { count: 'exact' })
-      .order('created_at', { ascending: false });
-    if (batchFilter) query = query.eq('batch_id', batchFilter);
-    if (historySemester !== 'ALL') query = query.eq('semester', historySemester);
-    if (historyExamType !== 'ALL') {
-      const { data: typeBatches } = await supabase
-        .from('exam_result_batches')
-        .select('id')
-        .eq('exam_type', historyExamType);
-      const typeIds = (typeBatches ?? []).map((b) => b.id);
-      if (typeIds.length === 0) {
-        historyIdsRef.current = new Set();
-        setHistory([]);
-        setHistoryTotal(0);
-        return;
-      }
-      query = query.in('batch_id', typeIds);
+    const params = new URLSearchParams();
+    if (historyBatch !== 'all') params.set('batch_id', historyBatch);
+    if (historySemester !== 'ALL') params.set('semester', historySemester);
+    if (historyExamType !== 'ALL') params.set('examType', historyExamType);
+    if (historySearch.trim()) params.set('search', historySearch.trim());
+    params.set('offset', String((historyPage - 1) * historyPageSize));
+    params.set('limit', String(historyPageSize));
+    try {
+      const res = await fetch(`/api/exam-results?${params.toString()}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { rows?: ExamResultRow[]; total?: number };
+      const rows = data.rows ?? [];
+      historyIdsRef.current = new Set(rows.map((r) => r.id));
+      setHistory(rows);
+      setHistoryTotal(data.total ?? 0);
+    } catch {
+      /* keep the previously loaded page on failure */
     }
-    if (historySearch.trim()) {
-      const q = escapeOrValue(historySearch.trim());
-      query = query.or(`roll_number.ilike.%${q}%,student_name.ilike.%${q}%`);
-    }
-    const from = (historyPage - 1) * historyPageSize;
-    const { data, count } = await query.range(from, from + historyPageSize - 1);
-    if (data) {
-      historyIdsRef.current = new Set((data as unknown as HistoryRow[]).map((r) => r.id));
-      setHistory(data as unknown as HistoryRow[]);
-      setHistoryTotal(count ?? 0);
-    }
-  }, [supabase, historyPage, historyPageSize, historyBatch, historySearch, historySemester, historyExamType]);
+  }, [historyPage, historyPageSize, historyBatch, historySearch, historySemester, historyExamType]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- async fetch, setState only after await
     void loadHistory();
   }, [loadHistory]);
 
-  const historyBatchRef = useRef('all');
-  useEffect(() => {
-    historyBatchRef.current = historyBatch;
-  }, [historyBatch]);
+  useRealtime<{ batch_id: string; action: string; status?: string }>('exam-result:batch', (payload) => {
+    if (payload?.action === 'deleted' && payload.batch_id === historyBatch) {
+      setHistoryBatch('all');
+    }
+    void loadBatches();
+    void loadHistory();
+  });
 
-  const loadBatchesRef = useRef(loadBatches);
-  useEffect(() => {
-    loadBatchesRef.current = loadBatches;
-  }, [loadBatches]);
-
-  const loadHistoryRef = useRef(loadHistory);
-  useEffect(() => {
-    loadHistoryRef.current = loadHistory;
-  }, [loadHistory]);
-
-  useEffect(() => {
-    const channel = supabase
-      .channel('admin-exam-sync')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'exam_result_batches' },
-        (payload) => {
-          const old = payload.old as { id?: string } | null;
-          if (payload.eventType === 'DELETE' && old?.id && historyBatchRef.current === old.id) {
-            setHistoryBatch('all');
-          }
-          void loadBatchesRef.current();
-          void loadHistoryRef.current();
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'exam_results' },
-        () => {
-          void loadHistoryRef.current();
-        }
-      )
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
-  }, [supabase]);
+  useRealtime<{ batch_id: string }>('exam-result:new', () => {
+    void loadHistory();
+  });
 
   const batchLabel = useMemo(() => {
     const map = new Map<string, string>();
@@ -446,7 +384,7 @@ export default function ExamResultDistributionSection() {
     }
   };
 
-  const runBatchAction = async (batch: ExamBatchRow, action: 'publish' | 'archive' | 'unarchive') => {
+  const runBatchAction = async (batch: ExamResultBatchRow, action: 'publish' | 'archive' | 'unarchive') => {
     try {
       const res = await fetch(`/api/exam-results/batches/${batch.id}`, {
         method: 'PATCH',
@@ -472,8 +410,9 @@ export default function ExamResultDistributionSection() {
     }
   };
 
-  const deleteBatch = async (batch: ExamBatchRow) => {
-    if (!window.confirm(`Delete batch "${batch.exam_type} • ${batch.semester} • ${batch.academic_year}" and its ${batch.total_files} files? This cannot be undone.`)) return;
+  const confirmDeleteBatch = async () => {
+    const batch = deleteTarget;
+    if (!batch) return;
     try {
       const res = await fetch(`/api/exam-results/batches/${batch.id}`, { method: 'DELETE' });
       const data = await res.json().catch(() => ({}));
@@ -487,10 +426,12 @@ export default function ExamResultDistributionSection() {
       void loadHistory();
     } catch {
       toast.error('Network error — could not reach the server');
+    } finally {
+      setDeleteTarget(null);
     }
   };
 
-  const viewBatchDetails = (batch: ExamBatchRow) => {
+  const viewBatchDetails = (batch: ExamResultBatchRow) => {
     setHistorySearch('');
     setHistorySemester('ALL');
     setHistoryExamType('ALL');
@@ -502,10 +443,10 @@ export default function ExamResultDistributionSection() {
   const historyTotalPages = Math.max(1, Math.ceil(historyTotal / historyPageSize));
   const historyPageSafe = Math.min(historyPage, historyTotalPages);
 
-  const downloadHref = (r: HistoryRow) =>
+  const downloadHref = (r: ExamResultRow) =>
     `${r.file_url}${r.file_url.includes('?') ? '&' : '?'}download=${encodeURIComponent(r.file_name)}`;
 
-  const displayName = (r: HistoryRow) => r.student_name ?? r.recipient_email.split('@')[0];
+  const displayName = (r: ExamResultRow) => r.student_name ?? r.recipient_email.split('@')[0];
 
   const historyFilterLabel = useMemo(() => {
     const parts: string[] = [];
@@ -662,7 +603,7 @@ export default function ExamResultDistributionSection() {
                             const student = studentOf(f);
                             const matched = Boolean(student && f.rollNo);
                             return (
-                              <tr key={f.id} className="hover:[&>td]:bg-[var(--divider-soft)]">
+                              <tr key={f.id} className="row-hover-divider-cells">
                                 <td style={{ padding: '12px 14px', fontSize: 13.5, borderBottom: '1px solid var(--divider)', color: 'var(--text)' }}>
                                   <span className="flex items-center gap-2">
                                     <FileText size={15} style={{ color: 'var(--primary)', flexShrink: 0 }} />
@@ -901,7 +842,7 @@ export default function ExamResultDistributionSection() {
                 </thead>
                 <tbody>
                   {batches.map((b) => (
-                    <tr key={b.id} className="hover:[&>td]:bg-[var(--divider-soft)]">
+                    <tr key={b.id} className="row-hover-divider-cells">
                       <td style={{ padding: '14px 18px', borderBottom: '1px solid var(--divider)' }}>
                         <span className="flex items-center gap-2 font-semibold" style={{ fontSize: 13.5, color: 'var(--accent)' }}>
                           <GraduationCap size={15} style={{ color: 'var(--primary)' }} />
@@ -936,7 +877,7 @@ export default function ExamResultDistributionSection() {
                               <Archive size={12} /> Archive
                             </button>
                           )}
-                          <button onClick={() => void deleteBatch(b)} className="btn btn-ghost btn-xs gap-1.5" style={{ border: '1.5px solid var(--surface-border)', color: 'var(--danger)' }}>
+                          <button onClick={() => setDeleteTarget(b)} className="btn btn-ghost btn-xs gap-1.5" style={{ border: '1.5px solid var(--surface-border)', color: 'var(--danger)' }}>
                             <Trash2 size={12} /> Delete
                           </button>
                         </div>
@@ -1023,7 +964,7 @@ export default function ExamResultDistributionSection() {
                   </thead>
                   <tbody>
                     {history.map((r) => (
-                      <tr key={r.id} className="hover:[&>td]:bg-[var(--divider-soft)]">
+                      <tr key={r.id} className="row-hover-divider-cells">
                         <td style={{ padding: '13px 18px', borderBottom: '1px solid var(--divider)', fontSize: 12.5, color: 'var(--text-light)', whiteSpace: 'nowrap' }}>
                           {new Date(r.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
                         </td>
@@ -1137,6 +1078,28 @@ export default function ExamResultDistributionSection() {
         </AnimatePresence>,
         document.body
       )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="Delete batch"
+        message={
+          deleteTarget ? (
+            <>
+              Delete batch <b>
+                {deleteTarget.exam_type} • {deleteTarget.semester} • {deleteTarget.academic_year}
+              </b>{' '}
+              and its {deleteTarget.total_files} file{deleteTarget.total_files === 1 ? '' : 's'}?
+              This cannot be undone.
+            </>
+          ) : (
+            ''
+          )
+        }
+        confirmLabel="Delete"
+        tone="danger"
+        onConfirm={confirmDeleteBatch}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

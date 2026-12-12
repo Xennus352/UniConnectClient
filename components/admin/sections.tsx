@@ -1,35 +1,55 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { apiFetch, markAttendance, getRollCallStudents, getTimetableTimeGrid, PERSISTED_PERIOD_LABELS, PERSISTED_LUNCH_LABEL } from '@/components/shared/api';
+import { apiFetch, getGenerations, getTimetableTimeGrid, PERSISTED_PERIOD_LABELS, PERSISTED_LUNCH_LABEL } from '@/components/shared/api';
 import type {
-  StudentRecord, StaffRecord, AttendanceRecord,
-  ClassSessionRecord, ScheduleRecord, AcademicTermRecord,
-  UserRecord,
+  StudentRecord, StaffRecord,
+  ScheduleRecord, AcademicTermRecord,
+  GenerationSessionResponse, UserRecord,
 } from '@/components/shared/api';
 import { useUniversityData } from '@/components/shared/useUniversityData';
+import { academicYearLabel, filterDisplayTerms } from '@/components/shared/terms';
 import WelcomeBar from '@/components/shared/WelcomeBar';
 import StatCard from '@/components/shared/StatCard';
 import MessageItem from '@/components/shared/MessageItem';
 import DataTable from '@/components/shared/DataTable';
 import ThemeSwitcher from '@/components/shared/ThemeSwitcher';
 import { toast } from 'sonner';
-import { useSupabase } from '@/utils/supabase/client';
-import { useConversations, useEvents, useEventRegistrations } from '@/lib/supabase/hooks';
+
 import { useSession } from '@/components/shared/session';
 import { useMyProfile } from '@/components/shared/useMyProfile';
 import PendingPostApprovals from '@/components/shared/PendingPostApprovals';
 import {
   Users, GraduationCap,
-  ClipboardCheck, CalendarDays, CalendarCheck,
-  Coins, Search, MessageSquare, Newspaper,
-  Filter, Plus, Download,
-  Check, X, Eye, BookOpen, Bell, MessageCircle, User, Ban,
+  CalendarDays, CalendarCheck,
+  Coins, Search, MessageSquare,
+  Plus, Download,
+  Eye, BookOpen, Bell, MessageCircle, User, Ban,
+  FlaskConical, DoorOpen,
 } from 'lucide-react';
+import {
+  buildGridDays,
+  groupSchedulesByCohort,
+  periodGridColumn,
+  sectionsOfSchedule,
+  TIMETABLE_GRID_COLUMNS,
+  TIMETABLE_LUNCH_COLUMN,
+  TIMETABLE_PERIOD_HEADERS,
+} from '@/components/shared/timetableGrid';
+import {
+  buildTimetableExportModel,
+  buildTimetableWorkbook,
+  timetableExportFileName,
+} from '@/components/shared/timetableExport';
+import {
+  downloadWorkbook,
+  loadSpreadsheet,
+} from '@/components/shared/excelExport';
+import TimetableExportPreview from '@/components/admin/TimetableExportPreview';
 import type {
   StudentData, LecturerData,
-  StaffData, RollCallData,
+  StaffData,
 } from '@/components/shared/types';
 export { default as FeedSection } from '@/components/shared/FeedSection';
 export { default as MessagesSection } from '@/components/shared/MessagesSection';
@@ -57,13 +77,115 @@ const timeLabel = (ts: number) => {
   return new Date(ts).toLocaleDateString();
 };
 
+/** Raw conversation row as returned by `/api/conversations`. */
+interface AdminConversationRow {
+  id: string;
+  preview?: string | null;
+  last_message_at?: number | null;
+  participant_meta?: Array<{ email?: string; name?: string; initials?: string }>;
+}
+
+/** Conversation preview as rendered by the admin dashboard. */
+interface AdminConversationPreview {
+  id: string;
+  preview: string;
+  lastMessageAt: number;
+  other: { name: string; initials: string };
+}
+
+/** Raw event row as returned by `/api/events`. */
+interface AdminEventRow {
+  id: string;
+  title?: string | null;
+  event_date: number;
+  location?: string | null;
+  category?: string | null;
+}
+
+interface AdminEventRegistrationCount {
+  count: number;
+}
+
 export function Dashboard() {
   const { user: session } = useSession();
   const me = session?.email ?? '';
-  const { conversations, loading: convLoading } = useConversations(useSupabase(), me);
-  const { events, loading: eventsLoading } = useEvents(useSupabase());
-  const eventIds = useMemo(() => (events ?? []).map((e) => e.id), [events]);
-  const { registrations } = useEventRegistrations(useSupabase(), eventIds, me);
+  
+  const [conversations, setConversations] = useState<AdminConversationPreview[]>([]);
+  const [convLoading, setConvLoading] = useState(true);
+  const [events, setEvents] = useState<AdminEventRow[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(true);
+  const [registrations, setRegistrations] = useState<Record<string, AdminEventRegistrationCount>>({});
+  
+  useEffect(() => {
+    async function loadConversations() {
+      setConvLoading(true);
+      try {
+        const data = await apiFetch<AdminConversationRow[]>(`/api/conversations?user=${encodeURIComponent(me)}`);
+        setConversations(
+          (data ?? []).map((row) => {
+            // The API returns the raw participant list — pick the other party.
+            const otherMeta =
+              (row.participant_meta ?? []).find(
+                (p) => (p.email ?? '').toLowerCase() !== me.toLowerCase()
+              ) ?? row.participant_meta?.[0];
+            return {
+              id: row.id,
+              preview: row.preview ?? '',
+              lastMessageAt: Number(row.last_message_at ?? 0),
+              other: {
+                name: otherMeta?.name ?? '',
+                initials: otherMeta?.initials ?? '',
+              },
+            };
+          })
+        );
+      } catch (e) {
+        console.error('Failed to load conversations:', e);
+      } finally {
+        setConvLoading(false);
+      }
+    }
+    loadConversations();
+  }, [me]);
+  
+  useEffect(() => {
+    async function loadEvents() {
+      setEventsLoading(true);
+      try {
+        const data = await apiFetch<AdminEventRow[]>('/api/events');
+        setEvents(data ?? []);
+      } catch (e) {
+        console.error('Failed to load events:', e);
+      } finally {
+        setEventsLoading(false);
+      }
+    }
+    loadEvents();
+  }, []);
+  
+  useEffect(() => {
+    async function loadRegistrations() {
+      if (events.length === 0) return;
+      try {
+        const eventIds = events.map((e) => e.id).join(',');
+        const rows = await apiFetch<Array<{ event_id: string }>>(
+          `/api/events/registrations?eventIds=${encodeURIComponent(eventIds)}`
+        );
+        const countsByEvent: Record<string, AdminEventRegistrationCount> = {};
+        for (const row of rows ?? []) {
+          if (!row?.event_id) continue;
+          countsByEvent[row.event_id] = {
+            count: (countsByEvent[row.event_id]?.count ?? 0) + 1,
+          };
+        }
+        setRegistrations(countsByEvent);
+      } catch (e) {
+        console.error('Failed to load registrations:', e);
+      }
+    }
+    loadRegistrations();
+  }, [events]);
+  
   const upcomingEvents = useMemo(
     () => (events ?? []).filter((e) => e.event_date >= UPCOMING_NOW).slice(0, 3),
     [events]
@@ -90,96 +212,125 @@ export function Dashboard() {
         <StatCard icon={<BookOpen size={20} />} iconBgClass="bg-warning/10 text-warning" value={usersLoading ? '—' : counts.admins} label="System Admins" trend={usersLoading ? 'Loading...' : 'Active accounts'} />
         <StatCard icon={<Coins size={20} />} iconBgClass="bg-success/10 text-success" value={usersLoading ? '—' : counts.total} label="Total Users" trend={usersLoading ? 'Loading...' : 'All active'} />
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-[1.6fr_1fr] gap-[18px]">
+      <div className="grid grid-cols-1 lg:grid-cols-[1.55fr_1fr] gap-5">
         <div>
           <PendingPostApprovals viewAllHref="/admin/moderation" />
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column' }}>
-          <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden', marginBottom: 16, flexShrink: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '18px 22px', borderBottom: '1px solid var(--surface)' }}>
-              <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                <CalendarDays size={16} /> Upcoming Events
+        <div className="flex flex-col gap-5">
+          <div className="liquid-glass-card overflow-hidden shrink-0" style={{ borderRadius: 'var(--radius-lg)' }}>
+            <div
+              className="flex items-center justify-between px-5 py-4"
+              style={{ borderBottom: '1px solid var(--divider)' }}
+            >
+              <div className="text-[15px] font-semibold tracking-[-0.015em] flex items-center gap-2.5" style={{ color: 'var(--text)' }}>
+                <span
+                  className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0"
+                  style={{ background: 'var(--tag-announcement-bg)', color: 'var(--primary)', border: '1px solid var(--glass-border)' }}
+                >
+                  <CalendarDays size={16} />
+                </span>
+                <span>Upcoming Events</span>
               </div>
-              <Link href="/admin/events" style={{ fontSize: 13, color: 'var(--primary)', cursor: 'pointer', fontWeight: 600, textDecoration: 'none' }}>Calendar →</Link>
+              <Link
+                href="/admin/events"
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[12px] font-semibold transition-colors"
+                style={{
+                  background: 'var(--surface-soft)',
+                  color: 'var(--primary)',
+                  border: '1px solid var(--glass-border)',
+                  textDecoration: 'none',
+                }}
+              >
+                Calendar →
+              </Link>
             </div>
             {!eventsLoading && upcomingEvents.length === 0 ? (
-              <div style={{ padding: '30px 22px', textAlign: 'center', color: 'var(--text-lighter)', fontSize: 14 }}>
+              <div className="py-8 px-5 text-center text-[13.5px]" style={{ color: 'var(--text-lighter)' }}>
                 No upcoming events
               </div>
             ) : (
-              <div style={{ padding: '6px 0' }}>
+              <div className="p-2">
                 {upcomingEvents.map((e) => (
                   <Link
                     key={e.id}
                     href="/admin/events"
-                    className="hover:bg-(--surface-soft)"
-                    style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '14px 22px', textDecoration: 'none', borderBottom: '1px solid var(--surface)', transition: 'background 0.15s' }}
+                    className="flex items-center gap-3 px-3.5 py-3 rounded-[14px] transition-colors row-hover-soft"
+                    style={{ textDecoration: 'none' }}
                   >
-                    <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0" style={{ background: 'rgba(40,114,161,0.12)', color: 'var(--primary)' }}>
+                    <div
+                      className="w-10 h-10 rounded-[12px] flex items-center justify-center shrink-0"
+                      style={{ background: 'var(--tag-announcement-bg)', color: 'var(--primary)', border: '1px solid var(--glass-border)' }}
+                    >
                       <CalendarCheck size={17} />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--accent)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.title}</div>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-lighter)', marginTop: 2 }}>
+                      <div className="text-[13.5px] font-semibold truncate" style={{ color: 'var(--text)' }}>{e.title}</div>
+                      <div className="text-[11.5px] mt-0.5 truncate" style={{ color: 'var(--text-light)' }}>
                         {new Date(e.event_date).toLocaleDateString()}
                         {e.location ? ` • ${e.location}` : ''}
                         {registrations?.[e.id] ? ` • ${registrations[e.id].count} registered` : ''}
                       </div>
                     </div>
-                    <span className="badge badge-sm shrink-0" style={{ background: 'rgba(40,114,161,0.12)', color: 'var(--primary)', border: 'none' }}>{e.category}</span>
+                    <span
+                      className="badge badge-sm rounded-full shrink-0"
+                      style={{ background: 'var(--tag-announcement-bg)', color: 'var(--tag-announcement-text)', border: '1px solid var(--tag-announcement-border)' }}
+                    >
+                      {e.category}
+                    </span>
                   </Link>
                 ))}
               </div>
             )}
           </div>
-          <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden', flex: 1 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '18px 22px', borderBottom: '1px solid var(--surface)' }}>
-              <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                <MessageSquare size={16} /> Messages
+
+          <div className="liquid-glass-card overflow-hidden flex-1" style={{ borderRadius: 'var(--radius-lg)' }}>
+            <div
+              className="flex items-center justify-between px-5 py-4"
+              style={{ borderBottom: '1px solid var(--divider)' }}
+            >
+              <div className="text-[15px] font-semibold tracking-[-0.015em] flex items-center gap-2.5" style={{ color: 'var(--text)' }}>
+                <span
+                  className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0"
+                  style={{ background: 'var(--tag-announcement-bg)', color: 'var(--primary)', border: '1px solid var(--glass-border)' }}
+                >
+                  <MessageSquare size={16} />
+                </span>
+                <span>Messages</span>
               </div>
-              <Link href="/admin/messages" style={{ fontSize: 13, color: 'var(--primary)', cursor: 'pointer', fontWeight: 600, textDecoration: 'none' }}>Open Chat →</Link>
+              <Link
+                href="/admin/messages"
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[12px] font-semibold transition-colors"
+                style={{
+                  background: 'var(--surface-soft)',
+                  color: 'var(--primary)',
+                  border: '1px solid var(--glass-border)',
+                  textDecoration: 'none',
+                }}
+              >
+                Open Chat →
+              </Link>
             </div>
-              {!convLoading ? (
-                conversations && conversations.length === 0 ? (
-                  <div style={{ padding: 30, textAlign: 'center', color: 'var(--text-lighter)', fontSize: 14 }}>No messages yet</div>
-                ) : (
-                  (conversations ?? []).slice(0, 3).map((conv) => (
-                    <MessageItem key={conv.id} initials={conv.other.initials} color="from-primary to-secondary" name={conv.other.name} preview={conv.preview} time={timeLabel(conv.lastMessageAt)} />
-                  ))
-                )
+            {!convLoading ? (
+              conversations && conversations.length === 0 ? (
+                <div className="py-8 px-5 text-center text-[13.5px]" style={{ color: 'var(--text-lighter)' }}>
+                  No messages yet
+                </div>
               ) : (
-                <div style={{ padding: 30, textAlign: 'center', color: 'var(--text-lighter)', fontSize: 14 }}>Loading...</div>
-              )}
+                (conversations ?? []).slice(0, 3).map((conv) => (
+                  <MessageItem key={conv.id} initials={conv.other.initials} color="from-primary to-secondary" name={conv.other.name} preview={conv.preview} time={timeLabel(conv.lastMessageAt)} />
+                ))
+              )
+            ) : (
+              <div className="py-8 px-5 text-center text-[13.5px]" style={{ color: 'var(--text-lighter)' }}>
+                Loading...
+              </div>
+            )}
           </div>
         </div>
       </div>
     </div>
   );
 }
-
-
-const ROLE_LABEL: Record<string, { label: string; bg: string; color: string }> = {
-  SYSTEM_ADMIN: { label: 'Admin', bg: 'rgba(217,70,239,0.14)', color: '#c026d3' },
-  STAFF: { label: 'Lecturer / Staff', bg: 'rgba(35,96,138,0.12)', color: '#23608a' },
-  STUDENT: { label: 'Student', bg: 'rgba(52,211,153,0.15)', color: '#16a34a' },
-};
-
-const PEOPLE_PAGE_SIZE = 10;
-
-function pageNumbers(total: number, current: number): (number | '…')[] {
-  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
-  const set = new Set<number>([1, total, current - 1, current, current + 1]);
-  const sorted = Array.from(set).filter((n) => n >= 1 && n <= total).sort((a, b) => a - b);
-  const out: (number | '…')[] = [];
-  let prev = 0;
-  for (const n of sorted) {
-    if (n - prev > 1) out.push('…');
-    out.push(n);
-    prev = n;
-  }
-  return out;
-}
-
 
 
 export function StudentsSection() {
@@ -421,7 +572,7 @@ export function StaffSection() {
           <Search size={14} style={{ color: 'var(--text-lighter)' }} />
           <input type="text" placeholder="Search staff..." style={{ border: 'none', background: 'none', outline: 'none', fontSize: 13, width: '100%', color: 'var(--text)', fontWeight: 500 }} />
         </div>
-        <select style={{ padding: '9px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 14, color: 'var(--text)', fontWeight: 500, minWidth: 140 }}><option>All Departments</option><option>Administration</option><option>Finance</option><option>IT Support</option><option>Library</option><option>HR</option></select>
+        <select style={{ padding: '9px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 14, color: 'var(--text)', fontWeight: 500, minWidth: 140 }}><option>All Departments</option><option>Administration</option><option>IT Support</option><option>Library</option><option>HR</option></select>
       </div>
       {loading && !data && <div style={{ fontSize: 13, color: 'var(--text-light)', marginBottom: 12 }}>Loading...</div>}
       {error && !data && <div style={{ fontSize: 12, color: 'var(--warning)', marginBottom: 12 }}>University server unreachable — retrying…</div>}
@@ -468,333 +619,13 @@ export function StaffSection() {
 
 export { default as ExamResultsSection } from '@/components/shared/ExamResultDistributionSection';
 
-export function RollCallSection() {
-  const [rollTab, setRollTab] = useState('Live');
-  const rollTabs = ['Dashboard', 'Live', 'My Attendance'];
-
-  const sessions = useUniversityData<ClassSessionRecord[]>(
-    useCallback(() => apiFetch<ClassSessionRecord[]>('/api/sessions'), [])
-  );
-  const firstSession = sessions.data && sessions.data.length > 0 ? sessions.data[0] : null;
-
-  return (
-    <div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-        <h1 style={{ fontSize: 26, fontWeight: 700, color: 'var(--accent)' }}>Roll Call</h1>
-        <button style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
-          <Download size={14} /> Export
-        </button>
-      </div>
-      <p style={{ fontSize: 14, color: 'var(--text-light)', marginBottom: 20 }}>Upload Excel, live marking & attendance tracking</p>
-      <div style={{ display: 'flex', gap: 4, marginBottom: 18, borderBottom: '1px solid var(--surface)' }}>
-        {rollTabs.map((t) => (
-          <button key={t} onClick={() => setRollTab(t)} style={{ padding: '12px 16px', fontSize: 13, fontWeight: 600, color: rollTab === t ? 'var(--primary)' : 'var(--text-light)', cursor: 'pointer', borderBottom: rollTab === t ? '2.5px solid var(--primary)' : '2.5px solid transparent', background: 'none', borderTop: 'none', borderLeft: 'none', borderRight: 'none' }}>
-            {t}
-          </button>
-        ))}
-      </div>
-      {sessions.loading && !sessions.data && <div style={{ fontSize: 13, color: 'var(--text-light)', marginBottom: 12 }}>Loading...</div>}
-      {sessions.error && !sessions.data && <div style={{ fontSize: 12, color: 'var(--warning)', marginBottom: 12 }}>University server unreachable — retrying…</div>}
-      <RollCallBoard session={firstSession} />
-    </div>
-  );
-}
-
-interface RollCallRow extends RollCallData {
-  studentId: string;
-}
-
-function RollCallBoard({ session }: { session: ClassSessionRecord | null }) {
-  const [rollData, setRollData] = useState<RollCallRow[]>([]);
-  const [yearPill, setYearPill] = useState('All');
-  const [spanRange, setSpanRange] = useState<{ startId: string; endId: string } | null>(null);
-  const yearPills = ['All', '1st', '2nd', '3rd', '4th'];
-  const totalPresent = rollData.filter(r => r.present).length;
-
-  // The attendance backend stores an actual contiguous range per student.
-  // This simple board marks whole-class presence, so resolve the schedule's
-  // full slot span once per session and submit it as the range.
-  useEffect(() => {
-    let alive = true;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- reset per-session cache
-    setSpanRange(null);
-    if (session) {
-      getRollCallStudents(session.scheduleId, session.sessionId)
-        .then((roster) => {
-          if (!alive || roster.slots.length === 0) return;
-          setSpanRange({
-            startId: roster.slots[0].slotId,
-            endId: roster.slots[roster.slots.length - 1].slotId,
-          });
-        })
-        .catch(() => {});
-    }
-    return () => { alive = false; };
-  }, [session]);
-
-  const fetcher = useCallback(() => {
-    if (!session) return Promise.resolve([] as RollCallRow[]);
-    return apiFetch<AttendanceRecord[]>(`/api/attendance?sessionId=${session.sessionId}`).then((records) =>
-      records.map((r) => ({
-        studentId: r.studentId,
-        rollNo: r.rollNo,
-        name: r.studentName,
-        initials: initialsOf(r.studentName),
-        color: 'from-info to-info/70',
-        year: '—',
-        present: r.attendanceStatus === 'PRESENT',
-      }))
-    );
-  }, [session]);
-
-  const { data, loading, error } = useUniversityData<RollCallRow[]>(fetcher);
-
-  useEffect(() => {
-    if (!data) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync server rows into toggleable state
-    setRollData(data);
-  }, [data]);
-
-  const persist = useCallback(async (next: RollCallRow[], prev: RollCallRow[]) => {
-    if (!session) return;
-    try {
-      await markAttendance(session.sessionId, next.map((r) => ({
-        studentId: r.studentId,
-        attendanceStatus: r.present ? 'PRESENT' as const : 'ABSENT' as const,
-        attendanceStartSlotId: r.present ? spanRange?.startId ?? null : null,
-        attendanceEndSlotId: r.present ? spanRange?.endId ?? null : null,
-      })));
-    } catch {
-      setRollData(prev);
-      toast.error('Failed to save attendance');
-    }
-  }, [session, spanRange]);
-
-  const togglePresent = (studentId: string, present: boolean) => {
-    const prev = rollData;
-    const next = prev.map(r => r.studentId === studentId ? { ...r, present } : r);
-    setRollData(next);
-    void persist(next, prev);
-  };
-
-  const markAllPresent = () => {
-    const prev = rollData;
-    const next = prev.map(r => ({ ...r, present: true }));
-    setRollData(next);
-    void persist(next, prev);
-  };
-
-  const saveAll = () => {
-    void persist(rollData, rollData);
-  };
-
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-[18px]">
-      <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', padding: 20 }}>
-        <h3 style={{ fontSize: 14, fontWeight: 700, color: 'var(--accent)', marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Filter size={16} /> Filter Options
-        </h3>
-        <div style={{ marginBottom: 16 }}>
-          <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Subject</label>
-          <select style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }}>{session ? <option>{session.courseCode} — {session.sectionName}</option> : <option>No active session</option>}</select>
-        </div>
-        <div style={{ marginBottom: 16 }}>
-          <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Date</label>
-          <input type="date" defaultValue={session ? session.sessionDate : ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
-        </div>
-        <div style={{ marginBottom: 16 }}>
-          <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Year</label>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
-            {yearPills.map((p) => (
-              <button key={p} onClick={() => setYearPill(p)} style={{ padding: '6px 14px', borderRadius: 20, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: yearPill === p ? '1.5px solid var(--primary)' : '1.5px solid var(--secondary)', background: yearPill === p ? 'linear-gradient(135deg, var(--primary), var(--primary-dark))' : 'var(--divider)', color: yearPill === p ? '#fff' : 'var(--text-light)' }}>
-                {p}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: 12, margin: '16px 0' }}>
-          <div style={{ textAlign: 'center', flex: 1, padding: 12, background: 'var(--secondary-lighter)', borderRadius: 'var(--radius-md)' }}>
-            <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--accent)' }}>{rollData.length}</div>
-            <div style={{ fontSize: 10, color: 'var(--text-light)', textTransform: 'uppercase', fontWeight: 700, marginTop: 2 }}>Total</div>
-          </div>
-          <div style={{ textAlign: 'center', flex: 1, padding: 12, background: 'var(--secondary-lighter)', borderRadius: 'var(--radius-md)' }}>
-            <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--success)' }}>{totalPresent}</div>
-            <div style={{ fontSize: 10, color: 'var(--text-light)', textTransform: 'uppercase', fontWeight: 700, marginTop: 2 }}>Present</div>
-          </div>
-          <div style={{ textAlign: 'center', flex: 1, padding: 12, background: 'var(--secondary-lighter)', borderRadius: 'var(--radius-md)' }}>
-            <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--danger)' }}>{rollData.length - totalPresent}</div>
-            <div style={{ fontSize: 10, color: 'var(--text-light)', textTransform: 'uppercase', fontWeight: 700, marginTop: 2 }}>Absent</div>
-          </div>
-        </div>
-        <div style={{ textAlign: 'center', fontSize: 12, color: 'var(--text-light)', marginBottom: 12 }}>
-          {rollData.length > 0 ? Math.round(totalPresent / rollData.length * 100) : 0}% attendance
-        </div>
-        <button onClick={saveAll} style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-          <Check size={14} /> Save Attendance
-        </button>
-      </div>
-      <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '18px 22px', borderBottom: '1px solid var(--surface)' }}>
-          <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
-            <ClipboardCheck size={16} /> Mark Attendance — {session ? session.courseCode : 'No active session'}
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--text-lighter)', fontWeight: 600 }}>{session ? session.sessionDate : '—'} • {rollData.length} students</div>
-        </div>
-        {session && (
-          <div style={{ padding: '12px 22px 0', fontSize: 12.5, color: 'var(--text-light)', fontWeight: 600 }}>
-            {session.courseCode} • {session.sectionName} • {session.sessionDate}
-          </div>
-        )}
-        {loading && !data && <div style={{ padding: '12px 22px 0', fontSize: 13, color: 'var(--text-light)' }}>Loading...</div>}
-        {error && !data && (
-          <div style={{ padding: '12px 22px 0' }}>
-            <div style={{ fontSize: 12, color: 'var(--warning)', marginBottom: 12 }}>University server unreachable — retrying…</div>
-          </div>
-        )}
-        {!loading && !error && rollData.length === 0 && (
-          <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-lighter)', fontSize: 14 }}>No attendance records yet</div>
-        )}
-        {rollData.length > 0 && (
-          <div style={{ padding: '16px 22px' }}>
-            <DataTable
-              columns={[
-                { key: 'rollNo', label: 'Roll No' },
-                { key: 'name', label: 'Student', render: (_, row: RollCallRow) => (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <div style={{ width: 34, height: 34, borderRadius: '50%', background: `linear-gradient(135deg, var(--primary), var(--primary-dark))`, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontWeight: 700, fontSize: 12 }}>{row.initials}</div>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--accent)' }}>{row.name}</span>
-                  </div>
-                )},
-                { key: 'year', label: 'Year' },
-                { key: 'present', label: 'Status', render: (_, row: RollCallRow) => (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <button
-                      onClick={() => togglePresent(row.studentId, true)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 12px', borderRadius: 20, fontSize: 11, fontWeight: 700, cursor: 'pointer', border: 'none', background: row.present ? '#dcfce7' : 'transparent', color: row.present ? '#166534' : 'var(--text-lighter)' }}
-                    >
-                      <Check size={12} /> Present
-                    </button>
-                    <button
-                      onClick={() => togglePresent(row.studentId, false)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 12px', borderRadius: 20, fontSize: 11, fontWeight: 700, cursor: 'pointer', border: 'none', background: !row.present ? '#fee2e2' : 'transparent', color: !row.present ? '#991b1b' : 'var(--text-lighter)' }}
-                    >
-                      <X size={12} /> Absent
-                    </button>
-                  </div>
-                )},
-              ]}
-              data={rollData}
-            />
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--divider)' }}>
-              <span style={{ fontSize: 12, color: 'var(--text-light)' }}>{totalPresent} of {rollData.length} present</span>
-              <button onClick={markAllPresent} style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Check size={14} /> Mark All Present
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-interface CohortGroup {
-  semesterNo: number;
-  section: string;
-  items: ScheduleRecord[];
-}
-
-const sectionsOf = (s: ScheduleRecord): string[] => {
-  const list = s.sections && s.sections.length > 0 ? s.sections : s.sectionName ? [s.sectionName] : [];
-  return list.map((x) => String(x).trim()).filter(Boolean);
-};
-
-/**
- * Presentation grouping key: semester + section. Schedules from different
- * semesters or sections are never merged into the same visual cell.
- */
-const groupSchedulesByCohort = (schedules: ScheduleRecord[]): CohortGroup[] => {
-  const map = new Map<string, CohortGroup>();
-  for (const s of schedules) {
-    const semesterNo = s.semesterNo ?? 0;
-    for (const section of sectionsOf(s)) {
-      const key = `${semesterNo}|${section}`;
-      const group = map.get(key) ?? { semesterNo, section, items: [] };
-      if (!map.has(key)) map.set(key, group);
-      group.items.push(s);
-    }
-  }
-  return [...map.values()].sort(
-    (a, b) => a.semesterNo - b.semesterNo || a.section.localeCompare(b.section)
-  );
-};
-
-interface AdminDayCell {
-  row: number;
-  span: number;
-  text: string;
-  sub: string;
-}
-
-/**
- * One day column of the 7-row body grid (P1,P2,P3,Lunch,P4,P5,P6; rows 1..7).
- * The lunch hour (12:00-13:00) is a structural break: it is never part of a
- * continuous course card. A 2-period course scheduled P3→P4 (11:00-12:00 +
- * 13:00-14:00) is rendered as two separated cells — one in the P3 row and one
- * in the P4 row — with the Lunch row empty between them. Courses that do not
- * cross the lunch boundary (P1-P2, P2-P3, P4-P5, P5-P6) stay one continuous
- * grid-row span. Co-located electives in the same window are joined into one
- * cell. Rows covered by a span yield null (nothing is emitted for them).
- */
-function buildAdminDay(schedules: ScheduleRecord[]): (AdminDayCell | 'lunch' | 'empty' | null)[] {
-  const placed: (AdminDayCell | null)[] = Array(8).fill(null);
-  for (const s of schedules) {
-    const start = s.startPeriodNo;
-    const end = Math.max(start, s.endPeriodNo ?? s.startPeriodNo);
-    const crossesLunch = start <= 3 && end >= 4;
-    const segments = crossesLunch
-      ? [
-          { row: start, span: 3 - start + 1 },
-          { row: 5, span: end - 4 + 1 },
-        ]
-      : [
-          {
-            row: start <= 3 ? start : start + 1,
-            span: (end <= 3 ? end : end + 1) - (start <= 3 ? start : start + 1) + 1,
-          },
-        ];
-    for (const seg of segments) {
-      const cur = placed[seg.row] ?? { row: seg.row, span: 0, text: '', sub: '' };
-      const codes = cur.text ? cur.text.split(' / ') : [];
-      if (!codes.includes(s.courseCode)) codes.push(s.courseCode);
-      cur.text = codes.join(' / ');
-      cur.sub = cur.sub ? `${cur.sub}, ${s.staffName}` : s.staffName;
-      cur.span = Math.max(cur.span, seg.span);
-      placed[seg.row] = cur;
-    }
-  }
-  const rows: (AdminDayCell | 'lunch' | 'empty' | null)[] = [];
-  for (let r = 1; r <= 7; r++) {
-    if (placed[r]) {
-      rows.push(placed[r] as AdminDayCell);
-      continue;
-    }
-    let covered = false;
-    for (const c of placed) {
-      if (c && c.row < r && c.row + c.span - 1 >= r) {
-        covered = true;
-        break;
-      }
-    }
-    rows.push(covered ? null : r === 4 ? 'lunch' : 'empty');
-  }
-  return rows;
-}
-
 function CohortCourseInfo({ items }: { items: ScheduleRecord[] }) {
   const rows = useMemo(() => {
     const byCode = new Map<string, { code: string; name: string; staff: Set<string> }>();
     for (const s of items) {
+      // LMS / Assignment reservations have no course; they belong on the grid
+      // but never in the course list.
+      if (s.scheduleType !== 'COURSE' || !s.courseCode) continue;
       const staff = (s.staffNames && s.staffNames.length > 0 ? s.staffNames : s.staffName ? [s.staffName] : []).join(', ');
       const cur = byCode.get(s.courseCode) ?? { code: s.courseCode, name: s.courseName ?? s.courseCode, staff: new Set<string>() };
       if (staff) cur.staff.add(staff);
@@ -830,18 +661,148 @@ function CohortCourseInfo({ items }: { items: ScheduleRecord[] }) {
   );
 }
 
+const FILLER_META: Record<'LMS' | 'ASSIGNMENT', { label: string; fg: string; bg: string; border: string }> = {
+  LMS: {
+    label: 'LMS',
+    fg: '#7c3aed',
+    bg: 'linear-gradient(135deg, rgba(139,92,246,0.14), rgba(139,92,246,0.05))',
+    border: '1.5px solid rgba(139,92,246,0.35)',
+  },
+  ASSIGNMENT: {
+    label: 'Assignment',
+    fg: '#d97706',
+    bg: 'linear-gradient(135deg, rgba(251,191,36,0.14), rgba(251,191,36,0.05))',
+    border: '1.5px solid rgba(251,191,36,0.35)',
+  },
+};
+
+/**
+ * A solver reservation that occupies a free cell. LMS / Assignment rows carry
+ * no course, room or staff, so they must never be rendered as a course card or
+ * included in the Course Information list.
+ */
+function FillerCard({ schedule }: { schedule: ScheduleRecord }) {
+  const meta = FILLER_META[schedule.scheduleType === 'ASSIGNMENT' ? 'ASSIGNMENT' : 'LMS'];
+  const sectionLabel = schedule.sections?.length ? ` · Section ${schedule.sections.join('+')}` : '';
+  return (
+    <div
+      title={`${meta.label} reservation${sectionLabel}`}
+      style={{
+        flex: '1 1 0%',
+        minWidth: 0,
+        minHeight: 112,
+        background: meta.bg,
+        border: meta.border,
+        borderRadius: 'var(--radius-md)',
+        padding: '6px 8px',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 4,
+        overflow: 'hidden',
+        boxSizing: 'border-box',
+      }}
+    >
+      <span
+        style={{
+          fontSize: 11,
+          fontWeight: 800,
+          color: meta.fg,
+          textTransform: 'uppercase',
+          letterSpacing: '0.4px',
+          textAlign: 'center',
+        }}
+      >
+        {meta.label}
+      </span>
+      <span
+        style={{
+          fontSize: 9,
+          fontWeight: 600,
+          color: 'var(--text-lighter)',
+          textTransform: 'uppercase',
+          letterSpacing: '0.3px',
+          textAlign: 'center',
+        }}
+      >
+        Reserved
+      </span>
+    </div>
+  );
+}
+
+const termYearLabel = (t: AcademicTermRecord): string => `AY ${academicYearLabel(t.academicYear)}`;
+
 export function TimetableSection() {
   const terms = useUniversityData<AcademicTermRecord[]>(
     useCallback(() => apiFetch<AcademicTermRecord[]>('/api/terms'), [])
   );
-  const activeTerm = useMemo(() => {
-    const list = terms.data ?? [];
-    return list.find((t) => t.status === 'ACTIVE') ?? list[0] ?? null;
-  }, [terms.data]);
+  const termOptions = useMemo(() => filterDisplayTerms(terms.data), [terms.data]);
+  // Default to the term that actually has a published timetable (the latest
+  // published generation), exactly like the lab timetable view. Falling back
+  // to a term merely marked PUBLISHED/ACTIVE used to select the wrong term and
+  // show "No schedules published yet" even though a published timetable
+  // existed for another term.
+  const [selectedTermId, setSelectedTermId] = useState<string>('');
+  const [publishedTermIds, setPublishedTermIds] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (selectedTermId || termOptions.length === 0) return undefined;
+    let alive = true;
+    (async () => {
+      try {
+        const lists = await Promise.all(
+          termOptions.map((t) => getGenerations(t.termId).catch(() => [] as GenerationSessionResponse[])),
+        );
+        if (!alive) return;
+        const withPublished = termOptions
+          .map((t, i) => ({ t, published: (lists[i] ?? []).find((g) => g.status === 'PUBLISHED') }))
+          .filter((x): x is { t: AcademicTermRecord; published: GenerationSessionResponse } => Boolean(x.published));
+        setPublishedTermIds(new Set(withPublished.map((x) => x.t.termId)));
+        if (withPublished.length > 0) {
+          withPublished.sort((a, b) => String(b.published.publishedAt ?? '').localeCompare(String(a.published.publishedAt ?? '')));
+          setSelectedTermId(withPublished[0].t.termId);
+        } else {
+          setSelectedTermId(termOptions[0].termId);
+        }
+      } catch {
+        if (alive) setSelectedTermId(termOptions[0].termId);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [selectedTermId, termOptions]);
+  const activeTerm = termOptions.find((t) => t.termId === selectedTermId) ?? null;
+  const termId = activeTerm?.termId ?? '';
 
-  const schedules = useUniversityData<ScheduleRecord[]>(
-    useCallback(() => (activeTerm ? apiFetch<ScheduleRecord[]>(`/api/schedules?termId=${activeTerm.termId}`) : Promise.resolve([])), [activeTerm])
+  // The generation list tells us whether this term has an unpublished
+  // COMPLETED generation (the only state that may be published).
+  const generationList = useUniversityData<GenerationSessionResponse[]>(
+    useCallback(() => (termId ? getGenerations(termId) : Promise.resolve([])), [termId]),
   );
+  const generations = generationList.data;
+  const refreshGenerations = generationList.refresh;
+  useEffect(() => {
+    if (termId) void refreshGenerations();
+  }, [termId, refreshGenerations]);
+  const completedGeneration = useMemo(
+    () => (generations ?? []).find((g) => g.status === 'COMPLETED') ?? null,
+    [generations],
+  );
+
+  // The admin timetable is the published timetable only. Draft/generation
+  // previews live in the generation review screens.
+  const schedules = useUniversityData<ScheduleRecord[]>(
+    useCallback(
+      () => (termId ? apiFetch<ScheduleRecord[]>(`/api/schedules/published?termId=${termId}`) : Promise.resolve([])),
+      [termId],
+    )
+  );
+  const refreshSchedules = schedules.refresh;
+  useEffect(() => {
+    if (termId) void refreshSchedules();
+  }, [termId, refreshSchedules]);
 
   const [timeGrid, setTimeGrid] = useState<{ periodLabels: string[]; lunchLabel: string }>({
     periodLabels: [...PERSISTED_PERIOD_LABELS],
@@ -860,13 +821,20 @@ export function TimetableSection() {
   const [viewSemester, setViewSemester] = useState<number | 'all'>('all');
   const [viewSection, setViewSection] = useState<string>('all');
 
-  const all = useMemo(() => schedules.data ?? [], [schedules.data]);
+  // Real course sessions plus the solver's LMS / Assignment reservations that
+  // occupy otherwise free cells. BREAK rows are intentionally omitted.
+  const all = useMemo(
+    () => (schedules.data ?? []).filter(
+      (s) => s.scheduleType === 'COURSE' || s.scheduleType === 'LMS' || s.scheduleType === 'ASSIGNMENT'
+    ),
+    [schedules.data]
+  );
   const semesterOptions = useMemo(
     () => [...new Set(all.map((s) => s.semesterNo ?? 0).filter((n) => n > 0))].sort((a, b) => a - b),
     [all]
   );
   const sectionOptions = useMemo(
-    () => [...new Set(all.flatMap(sectionsOf))].sort(),
+    () => [...new Set(all.flatMap(sectionsOfSchedule))].sort(),
     [all]
   );
 
@@ -874,28 +842,129 @@ export function TimetableSection() {
     const filtered = all.filter(
       (s) =>
         (viewSemester === 'all' || (s.semesterNo ?? 0) === viewSemester) &&
-        (viewSection === 'all' || sectionsOf(s).includes(viewSection))
+        (viewSection === 'all' || sectionsOfSchedule(s).includes(viewSection))
     );
-    return groupSchedulesByCohort(filtered);
+    const grouped = groupSchedulesByCohort(filtered);
+    // A combined-section row (e.g. "A+B") is filtered in for every section it
+    // serves. Without this, choosing Section A would still render the Section B
+    // and Section C grids — each containing only the shared courses. When the
+    // user picks a section, only that section's grid belongs on screen.
+    return viewSection === 'all' ? grouped : grouped.filter((g) => g.section === viewSection);
   }, [all, viewSemester, viewSection]);
 
   const dayByGroup = useMemo(
-    () =>
-      groups.map((g) => ({
-        group: g,
-        days: [1, 2, 3, 4, 5].map((d) =>
-          buildAdminDay(g.items.filter((s) => s.dayOfWeek === d))
-        ),
-      })),
+    () => groups.map((group) => ({ group })),
     [groups]
   );
+
+  // -------------------------------------------------------------------------
+  // Excel export
+  //
+  // The toolbar button only OPENS the preview. Nothing is written to disk
+  // until the admin presses "Export Excel" inside the preview modal; pressing
+  // "Cancel" closes it without exporting.
+  // -------------------------------------------------------------------------
+  const [exporting, setExporting] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  const exportScopeLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (viewSemester !== 'all') parts.push(`Semester ${viewSemester}`);
+    if (viewSection !== 'all') parts.push(`Section ${viewSection}`);
+    return parts.length > 0 ? parts.join(' · ') : 'All semesters · All sections';
+  }, [viewSemester, viewSection]);
+
+  const exportContext = useMemo(
+    () => ({
+      termId: termId || 'timetable',
+      termLabel: activeTerm
+        ? `${termYearLabel(activeTerm)} — ${
+            activeTerm.examTypeId
+              ? activeTerm.examTypeId.includes('final')
+                ? 'Final Exam'
+                : 'Midterm Exam'
+              : 'Base Term'
+          }`
+        : 'Published timetable',
+      academicYear: activeTerm?.academicYear != null ? academicYearLabel(activeTerm.academicYear) : '',
+      scopeLabel: exportScopeLabel,
+      exportedAt: new Date().toISOString(),
+      periodLabels: timeGrid.periodLabels,
+      lunchLabel: timeGrid.lunchLabel,
+    }),
+    [termId, activeTerm, exportScopeLabel, timeGrid]
+  );
+
+  // The preview model is pure (no spreadsheet library), so it can be built
+  // as soon as the modal opens.
+  const exportModel = useMemo(
+    () => (previewOpen ? buildTimetableExportModel(exportContext, groups) : null),
+    [previewOpen, exportContext, groups]
+  );
+
+  const openExportPreview = useCallback(() => {
+    if (groups.length === 0) {
+      toast.error('Nothing to export — the published timetable is empty for this view.');
+      return;
+    }
+    setPreviewOpen(true);
+  }, [groups.length]);
+
+  const closeExportPreview = useCallback(() => {
+    if (exporting) return;
+    setPreviewOpen(false);
+  }, [exporting]);
+
+  const handleExport = useCallback(async () => {
+    if (exporting) return;
+    if (!exportModel) {
+      toast.error('Nothing to export — the published timetable is empty for this view.');
+      return;
+    }
+    setExporting(true);
+    try {
+      // Lazy-load the spreadsheet library: it is ~1 MB and is only needed when
+      // the user actually asks for a workbook.
+      const XLSX = await loadSpreadsheet();
+
+      // `groups` is exactly what the screen shows, so the workbook mirrors it.
+      const workbook = buildTimetableWorkbook(XLSX, exportModel);
+      const fileName = timetableExportFileName(exportContext);
+      downloadWorkbook(XLSX, workbook, fileName);
+      setPreviewOpen(false);
+      toast.success(
+        `Exported ${exportModel.cohorts.length} schedule table${exportModel.cohorts.length === 1 ? '' : 's'} · ${fileName}`
+      );
+    } catch (err) {
+      console.error('[timetable] Excel export failed', err);
+      toast.error('Excel export failed — please try again.');
+    } finally {
+      setExporting(false);
+    }
+  }, [exporting, exportModel, exportContext]);
 
   return (
     <div>
       <h1 style={{ fontSize: 26, fontWeight: 700, color: 'var(--accent)', marginBottom: 4 }}>Timetable</h1>
       <p style={{ fontSize: 14, color: 'var(--text-light)', marginBottom: 20 }}>Weekly class schedule</p>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 18, flexWrap: 'wrap' }}>
-        <select style={{ padding: '9px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 14, color: 'var(--text)', fontWeight: 500, minWidth: 140 }}><option>{activeTerm ? `AY ${activeTerm.academicYear} — ${activeTerm.status.toLowerCase()}` : 'No active term'}</option></select>
+        <select
+          value={selectedTermId}
+          onChange={(e) => {
+            setSelectedTermId(e.target.value);
+            // Semester/section options are term-specific. Keeping a stale
+            // value would silently filter the new term down to zero groups.
+            setViewSemester('all');
+            setViewSection('all');
+          }}
+          style={{ padding: '9px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 14, color: 'var(--text)', fontWeight: 500, minWidth: 180, cursor: 'pointer' }}
+        >
+          {termOptions.map((t) => (
+            <option key={t.termId} value={t.termId}>
+              {termYearLabel(t)} — {t.examTypeId ? (t.examTypeId.includes('final') ? 'Final Exam' : 'Midterm Exam') : 'Base Term'} ({publishedTermIds.has(t.termId) ? 'published' : t.status.toLowerCase()})
+            </option>
+          ))}
+        </select>
         <select
           value={viewSemester === 'all' ? 'all' : String(viewSemester)}
           onChange={(e) => setViewSemester(e.target.value === 'all' ? 'all' : Number(e.target.value))}
@@ -916,123 +985,361 @@ export function TimetableSection() {
             <option key={n} value={n}>Section {n}</option>
           ))}
         </select>
-        <button style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+        {completedGeneration && (
+          <button
+            style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}
+            title={`Publish completed generation ${completedGeneration.generationId}`}
+          >
+            <FlaskConical size={14} /> Publish
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={openExportPreview}
+          disabled={groups.length === 0}
+          title={
+            groups.length === 0
+              ? 'No published timetable in the current view'
+              : `Preview the Excel export (${exportScopeLabel})`
+          }
+          style={{
+            background: 'linear-gradient(var(--primary), var(--primary-dark))',
+            color: '#fff',
+            borderRadius: 'var(--radius-sm)',
+            padding: '8px 16px',
+            fontSize: 13,
+            fontWeight: 600,
+            border: 'none',
+            cursor: groups.length === 0 ? 'not-allowed' : 'pointer',
+            opacity: groups.length === 0 ? 0.6 : 1,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
           <Download size={14} /> Export
         </button>
       </div>
       {(terms.loading || schedules.loading) && !terms.data && <div style={{ fontSize: 13, color: 'var(--text-light)', marginBottom: 12 }}>Loading...</div>}
+      {terms.data && !selectedTermId && <div style={{ fontSize: 13, color: 'var(--text-light)', marginBottom: 12 }}>Loading published timetable…</div>}
       {(terms.error || schedules.error) && !terms.data && <div style={{ fontSize: 12, color: 'var(--warning)', marginBottom: 12 }}>University server unreachable — retrying…</div>}
-      {!terms.loading && !terms.error && terms.data && !schedules.loading && !schedules.error && groups.length === 0 && (
+      {selectedTermId && !terms.loading && !terms.error && terms.data && !schedules.loading && !schedules.error && groups.length === 0 && (
         <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', padding: 40, textAlign: 'center', color: 'var(--text-lighter)', fontSize: 14 }}>
           No schedules published yet
         </div>
       )}
       {dayByGroup.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>
-          {dayByGroup.map(({ group, days }) => (
+          {dayByGroup.map(({ group }) => {
+            const courseCount = group.items.filter((s) => s.scheduleType === 'COURSE').length;
+            const fillerCount = group.items.length - courseCount;
+            return (
             <div key={`${group.semesterNo}|${group.section}`} className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden' }}>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, padding: '12px 18px', borderBottom: '1px solid var(--surface)' }}>
                 <span style={{ fontSize: 14, fontWeight: 800, color: 'var(--accent)' }}>
                   Semester {group.semesterNo} — Section {group.section}
                 </span>
                 <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--text-lighter)' }}>
-                  {group.items.length} {group.items.length === 1 ? 'session' : 'sessions'}
+                  {courseCount} {courseCount === 1 ? 'session' : 'sessions'}
                 </span>
+                {fillerCount > 0 && (
+                  <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--text-lighter)' }}>
+                    · {fillerCount} LMS/Assignment
+                  </span>
+                )}
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '120px repeat(5, 1fr)', gap: 1, background: 'var(--secondary)', borderTop: '1px solid var(--secondary)' }}>
-                <div style={{ background: 'linear-gradient(135deg, var(--primary), var(--primary-dark))', padding: '12px 8px', fontSize: 12, textAlign: 'center', fontWeight: 700, color: '#fff' }}>Time</div>
-                {['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].map((h) => (
-                  <div key={h} style={{ background: 'linear-gradient(135deg, var(--primary), var(--primary-dark))', padding: '12px 8px', fontSize: 12, textAlign: 'center', fontWeight: 700, color: '#fff' }}>{h}</div>
-                ))}
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '120px repeat(5, 1fr)', gridTemplateRows: 'repeat(7, minmax(64px, auto))', gap: 1, background: 'var(--secondary)', borderTop: '1px solid var(--secondary)' }}>
-                {[1, 2, 3, 4, 5, 6, 7].map((r) => {
-                  const isLunchRow = r === 4;
-                  const periodNo = r <= 3 ? r : r - 1;
-                  const timeLabel = isLunchRow
-                    ? `Lunch ${timeGrid.lunchLabel}`
-                    : `P${periodNo} ${timeGrid.periodLabels[periodNo - 1] ?? ''}`;
+              <div style={{ display: 'grid', gridTemplateColumns: `96px repeat(${TIMETABLE_GRID_COLUMNS - 1}, minmax(122px, 1fr))`, gap: 1, background: 'var(--secondary)', borderTop: '1px solid var(--secondary)' }}>
+                <div style={{ gridColumn: 1, gridRow: 1, background: 'var(--secondary-lighter)', padding: '9px 10px', fontSize: 10, fontWeight: 700, color: 'var(--text-light)', letterSpacing: '0.5px', textTransform: 'uppercase', display: 'flex', alignItems: 'center' }}>Day</div>
+                {TIMETABLE_PERIOD_HEADERS.map((h, ci) => {
+                  const isLunch = h === 'LUNCH';
                   return (
-                    <div key={`time-${r}`} style={{ gridColumn: 1, gridRow: r, background: 'var(--secondary-lighter)', padding: '12px 8px', fontSize: 11, textAlign: 'center', fontWeight: 700, color: 'var(--accent)', whiteSpace: 'nowrap' }}>
-                      {timeLabel}
+                    <div
+                      key={h}
+                      style={{
+                        gridColumn: ci + 2,
+                        gridRow: 1,
+                        background: isLunch ? 'rgba(251,191,36,0.12)' : 'var(--secondary-lighter)',
+                        padding: '9px 10px',
+                        fontSize: 11,
+                        fontWeight: 800,
+                        color: isLunch ? '#d97706' : 'var(--primary)',
+                        textAlign: 'center',
+                        borderRadius: 6,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 2,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <span>{h}</span>
+                      {!isLunch && (
+                        <span style={{ fontSize: 9.5, fontWeight: 500, color: 'var(--text-lighter)' }}>
+                          {timeGrid.periodLabels[ci < 3 ? ci : ci - 1] ?? ''}
+                        </span>
+                      )}
                     </div>
                   );
                 })}
-                {days.map((dayCells, di) =>
-                  dayCells.map((cell, r) => {
-                    const row = r + 1;
-                    if (cell === null) return null;
-                    if (cell === 'lunch') {
-                      return (
-                        <div key={`${di}-${row}`} style={{ gridColumn: di + 2, gridRow: row, background: 'repeating-linear-gradient(45deg, var(--divider), var(--divider) 6px, var(--secondary-lighter) 6px, var(--secondary-lighter) 12px)', padding: '12px 8px', fontSize: 11.5, textAlign: 'center', minHeight: 64, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'var(--text-lighter)', fontStyle: 'italic' }}>
-                          Lunch break
-                        </div>
-                      );
-                    }
-                    if (cell === 'empty') {
-                      return (
-                        <div key={`${di}-${row}`} style={{ gridColumn: di + 2, gridRow: row, background: 'var(--surface-soft)', padding: '12px 8px', minHeight: 64 }} />
-                      );
-                    }
-                    return (
+                {buildGridDays(group.items).map((gridDay) => {
+                  const day = gridDay.day;
+                  return (
+                    <React.Fragment key={`day-${day}`}>
+                      <div key={`day-header-${day}`} style={{ gridColumn: 1, gridRow: day + 1, position: 'sticky', left: 0, background: 'var(--secondary-lighter)', padding: '10px 12px', fontSize: 12.5, fontWeight: 800, color: 'var(--accent)', borderRadius: 6, borderStyle: 'solid', borderWidth: '1.5px', borderColor: 'var(--surface-border)', display: 'flex', flexDirection: 'column', justifyContent: 'center', boxShadow: '1px 0 0 var(--surface-border)' }}>
+                        {gridDay.name}
+                      </div>
+                      {/* LUNCH is a structural divider at grid column 5: no
+                          period may ever be rendered in this column. */}
                       <div
-                        key={`${di}-${row}`}
+                        key={`lunch-${day}`}
                         style={{
-                          gridColumn: di + 2,
-                          gridRow: `${cell.row} / span ${cell.span}`,
-                          background: 'linear-gradient(135deg, #e8f4fc, #d0e8f5)',
-                          borderRadius: 6,
-                          margin: 2,
-                          padding: '12px 8px',
-                          fontSize: 11.5,
-                          textAlign: 'center',
-                          minHeight: 64,
+                          gridColumn: TIMETABLE_LUNCH_COLUMN + 1,
+                          gridRow: day + 1,
+                          background: 'repeating-linear-gradient(45deg, var(--divider), var(--divider) 6px, var(--secondary-lighter) 6px, var(--secondary-lighter) 12px)',
+                          minHeight: 112,
                           display: 'flex',
                           flexDirection: 'column',
                           alignItems: 'center',
                           justifyContent: 'center',
-                          gap: 2,
                         }}
                       >
-                        <div style={{ fontWeight: 700, color: 'var(--primary)', fontSize: 11, overflowWrap: 'anywhere' }}>{cell.text}</div>
-                        {cell.sub && <div style={{ fontSize: 9.5, color: 'var(--text-lighter)' }}>{cell.sub}</div>}
+                        <span style={{ fontSize: 10, fontWeight: 700, color: 'var(--text-lighter)', fontStyle: 'italic', textTransform: 'uppercase', letterSpacing: '0.5px', whiteSpace: 'pre-line', textAlign: 'center' }}>
+                          LUNCH<br />{timeGrid.lunchLabel}
+                        </span>
                       </div>
-                    );
-                  })
-                )}
+                      {gridDay.segments.map((seg) => {
+                        // Grid columns: 1 = day label, 2..4 = P1..P3,
+                        // 5 = LUNCH, 6..8 = P4..P6.
+                        const colStart = periodGridColumn(seg.from) + 1;
+                        const span = seg.to - seg.from + 1;
+                        const isLab = seg.isLab;
+                        const roomCaption = seg.roomCaption;
+                        const roomMissing = seg.roomMissing;
+                        const cardBg = isLab
+                          ? 'linear-gradient(135deg, rgba(16,185,129,0.12), rgba(16,185,129,0.05))'
+                          : 'linear-gradient(135deg, rgba(40,114,161,0.14), rgba(40,114,161,0.05))';
+                        const cardBorder = isLab
+                          ? '1.5px solid rgba(16,185,129,0.35)'
+                          : '1.5px solid rgba(40,114,161,0.35)';
+                        const fgColor = isLab ? '#059669' : 'var(--primary)';
+                        const labelText = seg.label;
+                        return (
+                          <div
+                            key={`${day}-${seg.from}-${seg.to}`}
+                            style={{
+                              gridColumn: `${colStart} / span ${span}`,
+                              gridRow: `${day + 1} / span 1`,
+                              background: cardBg,
+                              border: cardBorder,
+                              borderRadius: 'var(--radius-md)',
+                              margin: 2,
+                              padding: '6px 10px',
+                              minHeight: 112,
+                              minWidth: 0,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 4,
+                              overflow: 'hidden',
+                              boxSizing: 'border-box',
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: 13.5,
+                                fontWeight: 800,
+                                color: fgColor,
+                                letterSpacing: '0.2px',
+                                maxWidth: '100%',
+                                lineHeight: 1.25,
+                                wordBreak: 'break-word',
+                                textAlign: 'center',
+                              }}
+                            >
+                              {seg.courseCodes.join(' / ')}
+                            </span>
+                            <span
+                              className="badge badge-xs"
+                              style={{
+                                background: isLab ? 'rgba(16,185,129,0.15)' : 'rgba(40,114,161,0.15)',
+                                color: fgColor,
+                                border: 'none',
+                                fontWeight: 700,
+                                lineHeight: 1,
+                                padding: '1px 5px',
+                                fontSize: 9.5,
+                                letterSpacing: '0.3px',
+                                textTransform: 'uppercase',
+                              }}
+                            >
+                              {labelText}
+                            </span>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 3,
+                                fontSize: 9.5,
+                                fontWeight: 700,
+                                color: roomMissing ? 'var(--warning)' : 'var(--text-light)',
+                                lineHeight: 1.25,
+                                maxWidth: '100%',
+                                textAlign: 'center',
+                              }}
+                            >
+                              <DoorOpen size={10} style={{ flexShrink: 0 }} />
+                              {roomCaption}
+                            </span>
+                            {seg.sectionsLabel && (
+                              <span
+                                style={{
+                                  fontSize: 9,
+                                  fontWeight: 600,
+                                  color: 'var(--text-lighter)',
+                                  textTransform: 'uppercase',
+                                  letterSpacing: '0.3px',
+                                  marginTop: 2,
+                                }}
+                              >
+                                {seg.sectionsLabel}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {[1, 2, 3, 4, 5, 6].filter((period) => !gridDay.covered.has(period)).map((period) => {
+                        const col = periodGridColumn(period) + 1;
+                        const fillers = gridDay.fillersByPeriod.get(period) ?? [];
+                        if (fillers.length > 0) {
+                          return (
+                            <div
+                              key={`filler-${period}`}
+                              style={{
+                                gridColumn: col,
+                                gridRow: day + 1,
+                                display: 'flex',
+                                gap: 4,
+                                padding: 2,
+                                minHeight: 112,
+                                minWidth: 0,
+                                boxSizing: 'border-box',
+                              }}
+                            >
+                              {fillers.map((f) => (
+                                <FillerCard key={f.scheduleId} schedule={f} />
+                              ))}
+                            </div>
+                          );
+                        }
+                        return (
+                          <div key={`empty-${period}`} style={{ gridColumn: col, gridRow: day + 1, background: 'var(--surface-soft)', padding: '6px 10px', minHeight: 112 }} />
+                        );
+                      })}
+                    </React.Fragment>
+                  );
+                })}
               </div>
               <CohortCourseInfo items={group.items} />
             </div>
-          ))}
+            );
+          })}
         </div>
+      )}
+      {previewOpen && exportModel && (
+        <TimetableExportPreview
+          model={exportModel}
+          fileName={timetableExportFileName(exportContext)}
+          exporting={exporting}
+          onCancel={closeExportPreview}
+          onConfirm={() => void handleExport()}
+        />
       )}
     </div>
   );
 }
 
 export { default as EventsSection } from '@/components/shared/EventsSection';
+export { default as FinanceSection } from '@/components/shared/FinanceSection';
 
-export function FinanceSection() {
-  return (
-    <div>
-      <h1 style={{ fontSize: 26, fontWeight: 700, color: 'var(--accent)', marginBottom: 4 }}>Finance</h1>
-      <p style={{ fontSize: 14, color: 'var(--text-light)', marginBottom: 20 }}>University budget and financial overview</p>
-      <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', padding: 40, textAlign: 'center', color: 'var(--text-lighter)', fontSize: 14 }}>
-        Nothing here yet
-      </div>
-    </div>
-  );
+
+interface SavedSettings {
+  notifications: { push: boolean; emailDigest: boolean; messageAlerts: boolean; eventReminders: boolean };
+  profile: { phone: string; bio: string };
 }
-
 
 export function SettingsSection() {
   const [settingsTab, setSettingsTab] = useState('Profile');
   const settingsTabs = ['Profile', 'Notifications', 'Security', 'Appearance', 'Blocked'];
   const [notifPrefs, setNotifPrefs] = useState({ push: true, emailDigest: false, messageAlerts: true, eventReminders: true });
+  const [profilePhone, setProfilePhone] = useState('');
+  const [profileBio, setProfileBio] = useState('');
+  const [savedProfile, setSavedProfile] = useState({ phone: '', bio: '' });
+  const [settingsLoading, setSettingsLoading] = useState(true);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [savingNotifs, setSavingNotifs] = useState(false);
   const { user: session } = useSession();
   const { profile, loading } = useMyProfile();
   const me = session?.email ?? '';
   const name = profile?.name || session?.name || 'User';
+
+  const loadSettings = useCallback(async () => {
+    setSettingsLoading(true);
+    try {
+      const saved = await apiFetch<SavedSettings>('/api/settings');
+      setNotifPrefs(saved.notifications);
+      setSavedProfile(saved.profile);
+      setProfilePhone(saved.profile.phone);
+      setProfileBio(saved.profile.bio);
+    } catch {
+      toast.error('Could not load your saved settings');
+    } finally {
+      setSettingsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- load saved settings on mount
+    void loadSettings();
+  }, [loadSettings]);
+
+  const saveProfile = async () => {
+    if (savingProfile) return;
+    setSavingProfile(true);
+    try {
+      const saved = await apiFetch<SavedSettings>('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: { phone: profilePhone, bio: profileBio } }),
+      });
+      setSavedProfile(saved.profile);
+      setProfilePhone(saved.profile.phone);
+      setProfileBio(saved.profile.bio);
+      toast.success('Profile settings saved');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not save your profile settings');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const saveNotifs = async () => {
+    if (savingNotifs) return;
+    setSavingNotifs(true);
+    try {
+      const saved = await apiFetch<SavedSettings>('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notifications: notifPrefs }),
+      });
+      setNotifPrefs(saved.notifications);
+      toast.success('Notification preferences saved');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not save notification preferences');
+    } finally {
+      setSavingNotifs(false);
+    }
+  };
 
   const notifToggles = [
     { key: 'push', label: 'Push Notifications', desc: 'Receive push notifications on your device' },
@@ -1064,13 +1371,35 @@ export function SettingsSection() {
                   <div className="text-center py-8 text-sm" style={{ color: 'var(--text-lighter)' }}>Loading profile...</div>
                 ) : (
                 <>
-                <div style={{ marginBottom: 16 }}><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Full Name</label><input type="text" defaultValue={name} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
-                <div style={{ marginBottom: 16 }}><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Email</label><input type="email" defaultValue={me} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
-                <div style={{ marginBottom: 16 }}><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Phone Number</label><input type="tel" defaultValue={profile?.phone || ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} /></div>
-                <div style={{ marginBottom: 16 }}><label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Bio</label><textarea placeholder="Tell us about yourself..." style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)', fontFamily: 'inherit', resize: 'vertical', minHeight: 80 }} /></div>
-                <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-                  <button style={{ background: 'transparent', color: 'var(--text-light)', borderRadius: 'var(--radius-sm)', padding: '10px 20px', fontSize: 13, fontWeight: 600, cursor: 'pointer', border: 'none' }}>Cancel</button>
-                  <button style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '10px 20px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer' }}>Save Changes</button>
+                <div style={{ marginBottom: 16 }}>
+                  <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Full Name</label>
+                  <input type="text" value={name} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
+                  <div style={{ fontSize: 11, color: 'var(--text-lighter)', marginTop: 4 }}>Managed by the academic office.</div>
+                </div>
+                <div style={{ marginBottom: 16 }}>
+                  <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Email</label>
+                  <input type="email" value={me} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
+                </div>
+                <div style={{ marginBottom: 16 }}>
+                  <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Phone Number</label>
+                  <input type="tel" value={profilePhone} onChange={(e) => setProfilePhone(e.target.value)} placeholder={profile?.phone || 'Enter a phone number'} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                </div>
+                <div style={{ marginBottom: 16 }}>
+                  <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Bio</label>
+                  <textarea value={profileBio} onChange={(e) => setProfileBio(e.target.value)} placeholder="Tell us about yourself..." maxLength={500} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)', fontFamily: 'inherit', resize: 'vertical', minHeight: 80 }} />
+                </div>
+                <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', alignItems: 'center' }}>
+                  {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+                  <button
+                    onClick={() => { setProfilePhone(savedProfile.phone); setProfileBio(savedProfile.bio); }}
+                    disabled={savingProfile}
+                    style={{ background: 'transparent', color: 'var(--text-light)', borderRadius: 'var(--radius-sm)', padding: '10px 20px', fontSize: 13, fontWeight: 600, cursor: 'pointer', border: 'none' }}
+                  >Cancel</button>
+                  <button
+                    onClick={() => void saveProfile()}
+                    disabled={savingProfile || settingsLoading}
+                    style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '10px 20px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', opacity: savingProfile || settingsLoading ? 0.6 : 1 }}
+                  >{savingProfile ? 'Saving...' : 'Save Changes'}</button>
                 </div>
                 </>
                 )}
@@ -1095,6 +1424,14 @@ export function SettingsSection() {
                     </button>
                   </div>
                 ))}
+                <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10, paddingTop: 14 }}>
+                  {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+                  <button
+                    onClick={() => void saveNotifs()}
+                    disabled={savingNotifs || settingsLoading}
+                    style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '10px 20px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', opacity: savingNotifs || settingsLoading ? 0.6 : 1 }}
+                  >{savingNotifs ? 'Saving...' : 'Save Preferences'}</button>
+                </div>
               </div>
             </div>
           )}

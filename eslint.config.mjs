@@ -12,6 +12,14 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Stale compiled artifacts that sit next to the TypeScript sources they
+    // were emitted from. Every import resolves to the `.ts` file explicitly,
+    // so these are never executed - they only duplicate the source.
+    "lib/timetable/**/*.js",
+    // Throwaway encoding probes left behind while verifying the MongoDB
+    // write path. They contain no logic.
+    "lib/generation/_test_write.ts",
+    "lib/generation/test_enc.ts",
   ]),
 ]);
 

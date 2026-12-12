@@ -6,8 +6,10 @@ import 'server-only';
 // the single source of truth. Route handlers import from here instead of
 // re-implementing the entity-graph joins.
 
-import { collection, COL } from '@/lib/mongo';
+import { collection, COL, getDb } from '@/lib/mongo';
+import { formatAcademicYear } from '@/lib/academic-year';
 import { getStaffByEmail, type StaffRow } from '@/lib/academic';
+import { resolveAssignmentTermId, type TermDoc } from '@/lib/generation/input-loader';
 import type { SessionIdentity } from '@/lib/session';
 import type { AssignmentStatus } from '@/components/shared/api';
 
@@ -91,7 +93,13 @@ export interface TeachingGroupRow {
   groupName: string;
   createdAt?: Date | string | null;
   createdByStaffId?: string | null;
-  members?: TeachingGroupMemberRow[];
+  /**
+   * Group members. The current shape is a denormalized
+   * `TeachingGroupMemberRow`; the 14 seeded/legacy documents store the bare
+   * teaching-assignment id instead, so both forms are accepted on read and
+   * resolved through `teachingAssignments` (see `normalizeGroupMembers`).
+   */
+  members?: (TeachingGroupMemberRow | string)[];
 }
 
 export interface SectionRow {
@@ -99,10 +107,20 @@ export interface SectionRow {
   sectionName: string;
 }
 
+export interface OrganizationalUnitRow {
+  _id: string;
+  unitName?: string;
+  unitCode?: string;
+}
+
 export interface TermRow {
   _id: string;
   academicYear?: number | string | null;
   status?: string;
+  /** Set on exam terms (midterm/final); a base term has none. */
+  examTypeId?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -114,7 +132,7 @@ export function iso(value: Date | string | null | undefined): string | null {
   return value instanceof Date ? value.toISOString() : value;
 }
 
-export const MEETING_TYPES = ['LECTURE', 'LAB'] as const;
+export const MEETING_TYPES = ['LECTURE', 'LAB', 'PRACTICAL', 'LISTENING'] as const;
 export type MeetingTypeValue = (typeof MEETING_TYPES)[number];
 
 /** AssignmentStatus enum from the old Spring entity (seed uses PENDING). */
@@ -234,6 +252,10 @@ export interface JoinContext {
   staffEmails: Map<string, string>;
   sections: Map<string, SectionRow>;
   terms: Map<string, TermRow>;
+  /** Teaching assignments by id — resolves legacy string-shaped group members. */
+  assignments: Map<string, TeachingAssignmentRow>;
+  /** Organizational units by id — supplies the unit display name. */
+  units: Map<string, OrganizationalUnitRow>;
 }
 
 const uniq = (values: (string | null | undefined)[]): string[] =>
@@ -244,11 +266,29 @@ export async function loadJoinContext(ids: {
   staffIds?: (string | null | undefined)[];
   sectionIds?: (string | null | undefined)[];
   termIds?: (string | null | undefined)[];
+  assignmentIds?: (string | null | undefined)[];
 }): Promise<JoinContext> {
   const courseIds = uniq(ids.courseIds ?? []);
-  const staffIds = uniq(ids.staffIds ?? []);
-  const sectionIds = uniq(ids.sectionIds ?? []);
+  const assignmentIds = uniq(ids.assignmentIds ?? []);
   const termIds = uniq(ids.termIds ?? []);
+
+  // The assignments are loaded first: their staff/section ids widen the join
+  // context so a legacy string-shaped group member can be resolved to the
+  // same staff/section/unit that the current object shape carries.
+  const assignmentDocs = assignmentIds.length
+    ? await collection<TeachingAssignmentRow>(COL.teachingAssignments)
+        .find({ _id: { $in: assignmentIds } })
+        .toArray()
+    : [];
+
+  const staffIds = uniq([
+    ...(ids.staffIds ?? []),
+    ...assignmentDocs.map((a) => a.staffId),
+  ]);
+  const sectionIds = uniq([
+    ...(ids.sectionIds ?? []),
+    ...assignmentDocs.map((a) => a.sectionId),
+  ]);
 
   const [courseDocs, staffDocs, sectionDocs, termDocs] = await Promise.all([
     courseIds.length
@@ -273,13 +313,31 @@ export async function loadJoinContext(ids: {
     : [];
   const emailByUserId = new Map(userDocs.map((u) => [u._id, u.email]));
 
+  // Some staff rows carry only `unitId`; the organizational unit supplies the
+  // display name so unit-scoped lists are never blank.
+  const unitIds = uniq(staffDocs.map((s) => s.unitId));
+  const unitDocs = unitIds.length
+    ? await collection<OrganizationalUnitRow>(COL.organizationalUnits)
+        .find({ _id: { $in: unitIds } })
+        .toArray()
+    : [];
+
   return {
     courses: new Map(courseDocs.map((c) => [c._id, c])),
     staff: new Map(staffDocs.map((s) => [s._id, s])),
     staffEmails: new Map(staffDocs.map((s) => [s._id, emailByUserId.get(s.userId) ?? ''])),
     sections: new Map(sectionDocs.map((s) => [s._id, s])),
     terms: new Map(termDocs.map((t) => [t._id, t])),
+    assignments: new Map(assignmentDocs.map((a) => [a._id, a])),
+    units: new Map(unitDocs.map((u) => [u._id, u])),
   };
+}
+
+/** Unit display name for a staff row: the row's own name, else the unit's. */
+export function staffUnitName(staff: StaffRow | undefined, ctx: JoinContext): string {
+  if (!staff) return '';
+  if (staff.unitName) return staff.unitName;
+  return staff.unitId ? (ctx.units.get(staff.unitId)?.unitName ?? '') : '';
 }
 
 export function assignmentToDto(assignment: TeachingAssignmentRow, ctx: JoinContext) {
@@ -297,15 +355,92 @@ export function assignmentToDto(assignment: TeachingAssignmentRow, ctx: JoinCont
     staffName: staff?.staffName ?? '',
     staffEmail: staff ? ctx.staffEmails.get(staff._id) ?? '' : '',
     unitId: staff?.unitId ?? '',
-    unitName: staff?.unitName ?? '',
+    unitName: staffUnitName(staff ?? undefined, ctx),
     sectionId: assignment.sectionId,
     sectionName: section?.sectionName ?? assignment.sectionName ?? '',
     termId: assignment.termId,
-    academicYear: term?.academicYear != null ? String(term.academicYear) : '',
+    academicYear: formatAcademicYear(term?.academicYear),
     assignmentStatus: (assignment.assignmentStatus ?? 'PENDING') as AssignmentStatus,
     assignedAt: iso(assignment.assignedAt) ?? '',
     assignedByStaffId: assignment.assignedByStaffId ?? '',
   };
+}
+
+/** The teaching-assignment ids a group refers to, for either member shape. */
+export function groupMemberAssignmentIds(
+  group: Pick<TeachingGroupRow, 'members'>
+): string[] {
+  return uniq(
+    (group.members ?? []).map((m) =>
+      typeof m === 'string' ? m : (m.assignmentId ?? '')
+    )
+  );
+}
+
+/**
+ * Resolve the term whose teaching data (assignments and combined classes)
+ * belongs to `requestedTermId`.
+ *
+ * An exam term (midterm/final) is a scheduling window inside an academic
+ * year; the teaching assignments and the combined classes themselves live in
+ * that year's base term. The generation input loader applies exactly this
+ * fallback to assignments, so the read APIs must use the same term — otherwise
+ * an exam-term timetable would show no teaching data at all.
+ *
+ * A term that already owns rows is returned unchanged.
+ */
+export async function resolveBaseTermId(requestedTermId: string): Promise<string> {
+  const [ownAssignments, ownGroups] = await Promise.all([
+    collection<TeachingAssignmentRow>(COL.teachingAssignments).countDocuments({
+      termId: requestedTermId,
+    }),
+    collection<TeachingGroupRow>(COL.teachingAssignmentGroups).countDocuments({
+      termId: requestedTermId,
+    }),
+  ]);
+  if (ownAssignments > 0 || ownGroups > 0) return requestedTermId;
+
+  const termDoc = await collection<TermDoc>(COL.academicTerms).findOne({
+    _id: requestedTermId,
+  });
+  if (!termDoc) return requestedTermId;
+
+  const fallbackTermId = await resolveAssignmentTermId(getDb(), termDoc);
+  if (!fallbackTermId || fallbackTermId === requestedTermId) return requestedTermId;
+  return fallbackTermId;
+}
+
+/**
+ * Resolve a group's members into the current denormalized shape.
+ *
+ * Legacy documents store the bare teaching-assignment id in `members[]`; the
+ * object shape that the create/add-members routes write carries the
+ * staff/section/unit display fields. Both are accepted here so a legacy group
+ * still reports its real unit (which the HOD "my classes" list and the unit
+ * filter depend on). An assignment that no longer exists degrades to an empty
+ * member rather than throwing.
+ */
+export function normalizeGroupMembers(
+  group: Pick<TeachingGroupRow, 'members'>,
+  ctx: JoinContext
+): TeachingGroupMemberRow[] {
+  return (group.members ?? []).map((m) => {
+    if (typeof m !== 'string') return m;
+    const assignment = ctx.assignments.get(m);
+    if (!assignment) {
+      return {
+        assignmentId: m,
+        staffId: '',
+        staffNo: '',
+        staffName: '',
+        sectionId: '',
+        sectionName: '',
+        unitId: '',
+        unitName: '',
+      };
+    }
+    return groupMemberFromAssignment(assignment, ctx);
+  });
 }
 
 export function groupMemberToDto(member: TeachingGroupMemberRow, ctx: JoinContext) {
@@ -319,7 +454,7 @@ export function groupMemberToDto(member: TeachingGroupMemberRow, ctx: JoinContex
     sectionId: member.sectionId,
     sectionName: section?.sectionName ?? member.sectionName ?? '',
     unitId: staff?.unitId ?? member.unitId ?? '',
-    unitName: staff?.unitName ?? member.unitName ?? '',
+    unitName: staffUnitName(staff, ctx) || member.unitName || '',
   };
 }
 
@@ -327,13 +462,13 @@ export function groupToDto(group: TeachingGroupRow, ctx: JoinContext) {
   const course = ctx.courses.get(group.courseId);
   const term = ctx.terms.get(group.termId);
   const academicYear = term?.academicYear ?? group.academicYear;
-  const members = [...(group.members ?? [])]
+  const members = normalizeGroupMembers(group, ctx)
     .sort((a, b) => (a.sectionName ?? '').localeCompare(b.sectionName ?? ''))
     .map((m) => groupMemberToDto(m, ctx));
   return {
     groupId: group._id,
     termId: group.termId,
-    academicYear: academicYear != null ? String(academicYear) : '',
+    academicYear: formatAcademicYear(academicYear),
     courseId: group.courseId,
     courseCode: course?.courseCode ?? group.courseCode ?? '',
     courseName: course?.courseName ?? group.courseName ?? '',
@@ -363,7 +498,7 @@ export function groupMemberFromAssignment(
     sectionId: assignment.sectionId,
     sectionName: section?.sectionName ?? assignment.sectionName ?? '',
     unitId: staff?.unitId ?? '',
-    unitName: staff?.unitName ?? '',
+    unitName: staffUnitName(staff, ctx),
   };
 }
 
@@ -390,8 +525,13 @@ export function parseMeetingRequirement(
   }
   const raw = body as Record<string, unknown>;
   const meetingType = raw.meetingType;
-  if (meetingType !== 'LECTURE' && meetingType !== 'LAB') {
-    return { ok: false, message: 'meetingType must be LECTURE or LAB' };
+  if (
+    meetingType !== 'LECTURE' &&
+    meetingType !== 'LAB' &&
+    meetingType !== 'PRACTICAL' &&
+    meetingType !== 'LISTENING'
+  ) {
+    return { ok: false, message: 'meetingType must be LECTURE, LAB, PRACTICAL, or LISTENING' };
   }
   const sessionsPerWeek = raw.sessionsPerWeek;
   if (typeof sessionsPerWeek !== 'number' || !Number.isInteger(sessionsPerWeek) || sessionsPerWeek <= 0) {

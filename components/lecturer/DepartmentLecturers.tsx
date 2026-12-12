@@ -3,7 +3,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { toast } from 'sonner';
-import { Users, Eye, Plus, Trash2, X, Loader2, Lock, CalendarDays, AlertTriangle } from 'lucide-react';
+import { Users, Eye, Plus, Trash2, X, Loader2, Lock, CalendarDays, AlertTriangle, Pencil } from 'lucide-react';
 import {
   getCurrentStaff,
   getTerms,
@@ -15,6 +15,7 @@ import {
   getPublishedSchedules,
   getTimeSlots,
   createTeachingAssignment,
+  updateTeachingAssignment,
   deleteTeachingAssignment,
   timeSlotOffsetMinutes,
   reanchorTime,
@@ -31,6 +32,17 @@ import type {
   TimeSlotResponse,
 } from '@/components/shared/api';
 import { fmtRange12 } from '@/components/shared/time';
+import { pickDefaultTerm } from '@/lib/terms';
+import { formatAcademicYear } from '@/lib/academic-year';
+
+const termYearLabel = (
+  terms: AcademicTermRecord[],
+  termId: string,
+  fallback = 'this term',
+): string => {
+  const term = terms.find((t) => t.termId === termId);
+  return term ? formatAcademicYear(term.academicYear) : fallback;
+};
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
@@ -95,10 +107,12 @@ const inputStyle: React.CSSProperties = {
   outline: 'none',
 };
 
-export function DepartmentLecturersSection() {
+export function DepartmentLecturersSection({ mode = 'hod' }: { mode?: 'hod' | 'admin' } = {}) {
+  const isAdmin = mode === 'admin';
   const [staff, setStaff] = useState<StaffRecord | null>(null);
   const [terms, setTerms] = useState<AcademicTermRecord[]>([]);
   const [termId, setTermId] = useState('');
+  const [unitFilter, setUnitFilter] = useState<string>('all');
   const [lecturers, setLecturers] = useState<LecturerResponse[]>([]);
   const [assignments, setAssignments] = useState<TeachingAssignmentResponse[]>([]);
   const [courses, setCourses] = useState<CourseRecord[]>([]);
@@ -116,30 +130,52 @@ export function DepartmentLecturersSection() {
   const [timeSlots, setTimeSlots] = useState<TimeSlotResponse[]>([]);
   const [confirmAssignment, setConfirmAssignment] = useState<TeachingAssignmentResponse | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [editingAssignment, setEditingAssignment] = useState<TeachingAssignmentResponse | null>(null);
+  const [editStaffId, setEditStaffId] = useState('');
+  const [updatingAssignment, setUpdatingAssignment] = useState(false);
 
-  const unitLecturers = useMemo(
-    () => lecturers.filter((l) => staff && l.unitId === staff.unitId),
-    [lecturers, staff]
+  const unitNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const l of lecturers) {
+      if (l.unitId && l.unitName) map.set(l.unitId, l.unitName);
+    }
+    return map;
+  }, [lecturers]);
+
+  const unitOptions = useMemo(
+    () => [...unitNameById.entries()].sort((a, b) => a[1].localeCompare(b[1])),
+    [unitNameById],
   );
+
+  const unitLecturers = useMemo(() => {
+    if (isAdmin) {
+      if (unitFilter === 'all') return lecturers;
+      return lecturers.filter((l) => l.unitId === unitFilter);
+    }
+    return lecturers.filter((l) => staff && l.unitId === staff.unitId);
+  }, [isAdmin, unitFilter, lecturers, staff]);
 
   const load = useCallback(
     async (tId: string) => {
       setLoading(true);
       setLoadError(null);
       try {
-        const current = staff ?? (await getCurrentStaff());
-        if (!staff) setStaff(current);
+        let current: StaffRecord | null = staff;
+        if (!isAdmin) {
+          current = staff ?? (await getCurrentStaff());
+          if (!staff) setStaff(current);
+        }
         const [list, ass, cols, secs, scp, sched, slotList] = await Promise.all([
           getLecturers(tId),
           getTeachingAssignments({ termId: tId }),
-          getCourses({ unitId: current.unitId }),
+          isAdmin ? getCourses() : getCourses({ unitId: current!.unitId }),
           getSections(),
           getGenerationScope(tId),
           getPublishedSchedules(tId),
           getTimeSlots(),
         ]);
         setLecturers(list);
-        setAssignments(ass.filter((a) => a.unitId === current.unitId));
+        setAssignments(isAdmin ? ass : ass.filter((a) => a.unitId === current!.unitId));
         setCourses(cols);
         setSections(secs);
         setScope(scp);
@@ -151,20 +187,33 @@ export function DepartmentLecturersSection() {
         setLoading(false);
       }
     },
-    [staff]
+    [isAdmin, staff]
   );
 
   useEffect(() => {
     let on = true;
     (async () => {
       try {
-        const current = await getCurrentStaff();
-        if (!on) return;
-        setStaff(current);
+        if (!isAdmin) {
+          const current = await getCurrentStaff();
+          if (!on) return;
+          setStaff(current);
+        }
         const termsList = await getTerms();
         if (!on) return;
-        setTerms(termsList);
-        const active = termsList.find((t) => t.status === 'ACTIVE') ?? termsList[0];
+        // Teaching assignments live on regular academic-year terms (no examTypeId),
+        // not exam-window terms (Midterm / Final). Keep one entry per academic year
+        // so e.g. "2026-2027 (active)" never appears three times in the dropdown.
+        const regularTerms = termsList.filter((t) => !t.examTypeId);
+        const dedupedTerms: AcademicTermRecord[] = [];
+        const seenYears = new Set<number>();
+        for (const t of regularTerms.length > 0 ? regularTerms : termsList) {
+          if (seenYears.has(t.academicYear)) continue;
+          seenYears.add(t.academicYear);
+          dedupedTerms.push(t);
+        }
+        setTerms(dedupedTerms);
+        const active = pickDefaultTerm(dedupedTerms);
         if (active) setTermId(active.termId);
       } catch {
         // Terms could not be loaded; the table will surface the load error.
@@ -173,7 +222,7 @@ export function DepartmentLecturersSection() {
     return () => {
       on = false;
     };
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- reload on term change
@@ -181,6 +230,7 @@ export function DepartmentLecturersSection() {
   }, [termId, load]);
 
   const isHod = staff ? staff.positions.includes('HOD') : false;
+  const canManage = isAdmin || isHod;
 
   const sectionOptionsForCourse = useMemo(() => {
     const course = courses.find((c) => c.courseId === formCourseId);
@@ -212,7 +262,7 @@ export function DepartmentLecturersSection() {
   };
 
   const submitAssign = async () => {
-    if (!staff || !termId || saving) return;
+    if ((!isAdmin && !staff) || !termId || saving) return;
     if (!formCourseId || !formSectionId || !formStaffId) {
       toast.error('Choose a course, a section and a lecturer to assign');
       return;
@@ -229,12 +279,12 @@ export function DepartmentLecturersSection() {
         sectionId: formSectionId,
         termId,
         assignmentStatus: 'ACTIVE',
-        assignedByStaffId: staff.staffId,
+        ...(staff ? { assignedByStaffId: staff.staffId } : {}),
       });
       toast.success('Lecturer assigned to the course');
       setAssignOpen(false);
       const [ass, list] = await Promise.all([getTeachingAssignments({ termId }), getLecturers(termId)]);
-      setAssignments(ass.filter((a) => a.unitId === staff.unitId));
+      setAssignments(isAdmin ? ass : ass.filter((a) => a.unitId === staff!.unitId));
       setLecturers(list);
       const updated = list.find((l) => l.staffId === formStaffId);
       if (updated && selected?.staffId === formStaffId) setSelected(updated);
@@ -245,18 +295,50 @@ export function DepartmentLecturersSection() {
     }
   };
 
+  const openEditAssignment = (assignment: TeachingAssignmentResponse) => {
+    setEditingAssignment(assignment);
+    setEditStaffId(assignment.staffId);
+  };
+
+  const submitEditAssignment = async () => {
+    if (!editingAssignment || !editStaffId || updatingAssignment) return;
+    setUpdatingAssignment(true);
+    try {
+      await updateTeachingAssignment(editingAssignment.assignmentId, {
+        staffId: editStaffId,
+      });
+      toast.success('Teaching assignment updated');
+      setEditingAssignment(null);
+      const [ass, list] = await Promise.all([getTeachingAssignments({ termId }), getLecturers(termId)]);
+      setAssignments(isAdmin ? ass : ass.filter((a) => a.unitId === staff!.unitId));
+      setLecturers(list);
+      if (selected) {
+        const refreshed = list.find((l) => l.staffId === selected.staffId);
+        if (refreshed) setSelected(refreshed);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not update assignment');
+    } finally {
+      setUpdatingAssignment(false);
+    }
+  };
+
   const confirmRemoveAssignment = (assignment: TeachingAssignmentResponse) => setConfirmAssignment(assignment);
 
   const removeAssignment = async (assignment: TeachingAssignmentResponse) => {
-    if (!staff || removing) return;
+    if ((!isAdmin && !staff) || removing) return;
     setRemoving(true);
     try {
       await deleteTeachingAssignment(assignment.assignmentId);
       toast.success('Assignment removed');
       setConfirmAssignment(null);
-      const ass = await getTeachingAssignments({ termId });
-      setAssignments(ass.filter((a) => a.unitId === staff.unitId));
-      if (selected) setLecturers(await getLecturers(termId));
+      const [ass, list] = await Promise.all([getTeachingAssignments({ termId }), getLecturers(termId)]);
+      setAssignments(isAdmin ? ass : ass.filter((a) => a.unitId === staff!.unitId));
+      setLecturers(list);
+      if (selected) {
+        const refreshed = list.find((l) => l.staffId === selected.staffId);
+        if (refreshed) setSelected(refreshed);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not remove assignment');
     } finally {
@@ -289,10 +371,35 @@ export function DepartmentLecturersSection() {
               <Users size={18} style={{ color: 'var(--primary)' }} /> Lecturers
             </h2>
             <p style={{ fontSize: 12.5, color: 'var(--text-light)', margin: '4px 0 0' }}>
-              {staff ? `${staff.unitName} unit — ${unitLecturers.length} lecturer${unitLecturers.length === 1 ? '' : 's'}` : 'Loading …'}
+              {isAdmin
+                ? `${unitFilter === 'all' ? 'All Faculties / Departments' : (unitOptions.find(([id]) => id === unitFilter)?.[1] ?? 'Selected Faculty / Department')} — ${unitLecturers.length} lecturer${unitLecturers.length === 1 ? '' : 's'}`
+                : staff
+                  ? `${staff.unitName} unit — ${unitLecturers.length} lecturer${unitLecturers.length === 1 ? '' : 's'}`
+                  : 'Loading …'}
             </p>
           </div>
-          <div className="flex items-center" style={{ gap: 8 }}>
+          <div className="flex items-center flex-wrap" style={{ gap: 8 }}>
+            {isAdmin && (
+              <>
+                <label style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-light)' }}>Faculty / Department</label>
+                <select
+                  value={unitFilter}
+                  onChange={(e) => {
+                    setUnitFilter(e.target.value);
+                    setSelected(null);
+                  }}
+                  className="cursor-pointer"
+                  style={{ ...inputStyle, width: 'auto', minWidth: 190 }}
+                >
+                  <option value="all">All Faculties / Departments</option>
+                  {unitOptions.map(([id, name]) => (
+                    <option key={id} value={id}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
             <label style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-light)' }}>Term</label>
             <select
               value={termId}
@@ -305,14 +412,14 @@ export function DepartmentLecturersSection() {
             >
               {terms.map((t) => (
                 <option key={t.termId} value={t.termId}>
-                  {String(t.academicYear)} {t.status === 'ACTIVE' ? '(active)' : ''}
+                  {formatAcademicYear(t.academicYear)} {t.status === 'ACTIVE' ? '(active)' : ''}
                 </option>
               ))}
             </select>
           </div>
         </div>
 
-        {!isHod && staff && (
+        {!canManage && staff && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 20px', fontSize: 12, color: 'var(--text-light)', background: 'var(--divider)' }}>
             <Lock size={12} /> View only — only a head of department (HOD) can assign lecturers to courses.
           </div>
@@ -327,13 +434,14 @@ export function DepartmentLecturersSection() {
             <div style={{ padding: '32px 20px', textAlign: 'center', fontSize: 13, color: '#dc2626' }}>{loadError}</div>
           ) : unitLecturers.length === 0 ? (
             <div style={{ padding: '32px 20px', textAlign: 'center', fontSize: 13, color: 'var(--text-light)' }}>
-              No lecturers found in this unit{termId ? ` for ${terms.find((t) => t.termId === termId)?.academicYear ?? 'this term'}` : ''}.
+              No lecturers found in this unit{termId ? ` for ${termYearLabel(terms, termId)}` : ''}.
             </div>
           ) : (
             <table className="w-full" style={{ borderCollapse: 'collapse', fontSize: 13 }}>
               <thead>
                 <tr style={{ background: 'var(--divider)', color: 'var(--text-light)', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
                   <th style={{ textAlign: 'left', padding: '10px 20px' }}>Lecturer</th>
+                  {isAdmin && <th style={{ textAlign: 'left', padding: '10px 8px' }}>Faculty / Department</th>}
                   <th style={{ textAlign: 'left', padding: '10px 8px' }}>Positions</th>
                   <th style={{ textAlign: 'center', padding: '10px 8px' }}>Courses</th>
                   <th style={{ textAlign: 'left', padding: '10px 8px' }}>Semesters taught</th>
@@ -370,6 +478,11 @@ export function DepartmentLecturersSection() {
                           </div>
                         </div>
                       </td>
+                      {isAdmin && (
+                        <td style={{ padding: '10px 8px', fontSize: 12, fontWeight: 600, color: 'var(--text-light)' }}>
+                          {l.unitName || '—'}
+                        </td>
+                      )}
                       <td style={{ padding: '10px 8px' }}>
                         <span style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap' }}>{l.positions.map(positionBadge)}</span>
                       </td>
@@ -400,7 +513,7 @@ export function DepartmentLecturersSection() {
                         >
                           <Eye size={12} /> View
                         </button>
-                        {isHod && (
+                        {canManage && (
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -455,7 +568,7 @@ export function DepartmentLecturersSection() {
                 <span style={{ fontSize: 11.5, fontWeight: 800, padding: '4px 10px', borderRadius: 999, background: 'var(--divider)', color: 'var(--text-light)' }}>
                   {semestersTaughtOf(selected).length} semester{semestersTaughtOf(selected).length === 1 ? '' : 's'}
                 </span>
-                {isHod && (
+                {canManage && (
                   <button
                     onClick={() => openAssign(selected)}
                     className="btn btn-sm gap-1.5 border-none text-white cursor-pointer"
@@ -471,7 +584,7 @@ export function DepartmentLecturersSection() {
               <div style={{ fontSize: 13, fontWeight: 800, color: 'var(--accent)', marginBottom: 10 }}>Assigned courses</div>
               {selected.assignedCourses.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--text-light)', padding: '12px 0' }}>
-                  {selected.staffName} is not assigned to any courses{termId ? ` for ${terms.find((t) => t.termId === termId)?.academicYear ?? 'this term'}` : ''}.
+                  {selected.staffName} is not assigned to any courses{termId ? ` for ${termYearLabel(terms, termId)}` : ''}.
                 </div>
               ) : (
                 <div style={{ display: 'grid', gap: 8 }}>
@@ -515,15 +628,25 @@ export function DepartmentLecturersSection() {
                       >
                         {a.assignmentStatus.toLowerCase()}
                       </span>
-                      {isHod && (
-                        <button
-                          onClick={() => confirmRemoveAssignment(a)}
-                          disabled={removing}
-                          className="btn btn-sm btn-ghost gap-1 cursor-pointer disabled:opacity-50"
-                          style={{ color: '#dc2626', fontWeight: 700 }}
-                        >
-                          <Trash2 size={12} /> Remove
-                        </button>
+                      {canManage && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => openEditAssignment(a)}
+                            disabled={updatingAssignment}
+                            className="btn btn-sm btn-ghost gap-1 cursor-pointer disabled:opacity-50"
+                            style={{ color: 'var(--primary)', fontWeight: 700 }}
+                          >
+                            <Pencil size={12} /> Reassign
+                          </button>
+                          <button
+                            onClick={() => confirmRemoveAssignment(a)}
+                            disabled={removing}
+                            className="btn btn-sm btn-ghost gap-1 cursor-pointer disabled:opacity-50"
+                            style={{ color: '#dc2626', fontWeight: 700 }}
+                          >
+                            <Trash2 size={12} /> Remove
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))}
@@ -535,7 +658,7 @@ export function DepartmentLecturersSection() {
               </div>
               {selectedSchedules.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--text-light)', padding: '12px 0' }}>
-                  No published timetable sessions for {selected.staffName}{termId ? ` in ${terms.find((t) => t.termId === termId)?.academicYear ?? 'this term'}` : ''}.
+                  No published timetable sessions for {selected.staffName}{termId ? ` in ${termYearLabel(terms, termId)}` : ''}.
                 </div>
               ) : (
                 <div style={{ overflowX: 'auto' }}>
@@ -629,7 +752,7 @@ export function DepartmentLecturersSection() {
         </div>
       )}
 
-      {assignOpen && staff && isHod && (
+      {assignOpen && canManage && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(8, 18, 26, 0.45)', backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' }}>
           <div className="bg-base-100 w-full max-w-md" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px', borderBottom: '1px solid var(--surface)' }}>
@@ -642,8 +765,10 @@ export function DepartmentLecturersSection() {
               <div>
                 <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-light)', display: 'block', marginBottom: 5 }}>Lecturer</label>
                 <select value={formStaffId} onChange={(e) => setFormStaffId(e.target.value)} className="cursor-pointer" style={inputStyle}>
-                  {unitLecturers.map((l) => (
-                    <option key={l.staffId} value={l.staffId}>{l.staffName} ({l.staffNo})</option>
+                  {(isAdmin ? lecturers : unitLecturers).map((l) => (
+                    <option key={l.staffId} value={l.staffId}>
+                      {l.staffName} ({l.staffNo}){isAdmin && l.unitName ? ` — ${l.unitName}` : ''}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -651,9 +776,14 @@ export function DepartmentLecturersSection() {
                 <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-light)', display: 'block', marginBottom: 5 }}>Course</label>
                 <select value={formCourseId} onChange={(e) => { setFormCourseId(e.target.value); setFormSectionId(''); }} className="cursor-pointer" style={inputStyle}>
                   <option value="">Choose a course…</option>
-                  {courses.map((c) => (
-                    <option key={c.courseId} value={c.courseId}>{c.courseCode} — {c.courseName} (S{c.semesterNo})</option>
-                  ))}
+                  {courses
+                    .filter((c) => !isAdmin || unitFilter === 'all' || c.unitId === unitFilter)
+                    .map((c) => (
+                      <option key={c.courseId} value={c.courseId}>
+                        {c.courseCode} — {c.courseName} (S{c.semesterNo})
+                        {isAdmin && c.unitId && unitNameById.get(c.unitId) ? ` · ${unitNameById.get(c.unitId)}` : ''}
+                      </option>
+                    ))}
                 </select>
               </div>
               <div>
@@ -666,7 +796,7 @@ export function DepartmentLecturersSection() {
                 </select>
               </div>
               <p style={{ fontSize: 11.5, color: 'var(--text-light)', margin: 0 }}>
-                The lecturer teaches this course for the selected section in {terms.find((t) => t.termId === termId)?.academicYear ?? 'the current year'}. Each course &amp; section pair can have one lecturer per term.
+                The lecturer teaches this course for the selected section in {termYearLabel(terms, termId, 'the current year')}. Each course &amp; section pair can have one lecturer per term.
               </p>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, padding: '14px 20px', borderTop: '1px solid var(--surface)' }}>
@@ -678,6 +808,45 @@ export function DepartmentLecturersSection() {
                 style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
               >
                 {saving && <Loader2 size={13} className="animate-spin" />} Assign
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editingAssignment && canManage && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(8, 18, 26, 0.45)', backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' }}>
+          <div className="bg-base-100 w-full max-w-md" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px', borderBottom: '1px solid var(--surface)' }}>
+              <div style={{ fontSize: 15, fontWeight: 800, color: 'var(--accent)' }}>Reassign teaching assignment</div>
+              <button onClick={() => setEditingAssignment(null)} className="btn btn-ghost btn-sm btn-circle cursor-pointer" style={{ color: 'var(--text-light)' }}>
+                <X size={15} />
+              </button>
+            </div>
+            <div style={{ padding: '16px 20px', display: 'grid', gap: 14 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--text-light)' }}>
+                <strong style={{ color: 'var(--accent)' }}>{editingAssignment.courseCode}</strong> — {editingAssignment.courseName} ({editingAssignment.sectionName})
+              </div>
+              <div>
+                <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-light)', display: 'block', marginBottom: 5 }}>New Lecturer</label>
+                <select value={editStaffId} onChange={(e) => setEditStaffId(e.target.value)} className="cursor-pointer" style={inputStyle}>
+                  {(isAdmin ? lecturers : unitLecturers).map((l) => (
+                    <option key={l.staffId} value={l.staffId}>
+                      {l.staffName} ({l.staffNo}){isAdmin && l.unitName ? ` — ${l.unitName}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, padding: '14px 20px', borderTop: '1px solid var(--surface)' }}>
+              <button onClick={() => setEditingAssignment(null)} disabled={updatingAssignment} className="btn btn-ghost btn-sm cursor-pointer" style={{ color: 'var(--text-light)' }}>Cancel</button>
+              <button
+                onClick={submitEditAssignment}
+                disabled={updatingAssignment || !editStaffId}
+                className="btn btn-sm gap-1.5 border-none text-white cursor-pointer disabled:opacity-60"
+                style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
+              >
+                {updatingAssignment && <Loader2 size={13} className="animate-spin" />} Save
               </button>
             </div>
           </div>

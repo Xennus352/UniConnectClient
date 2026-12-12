@@ -1,11 +1,11 @@
 'use client';
 
-import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import Link from 'next/link';
-import { useSupabase } from '@/utils/supabase/client';
-import { useFeedPosts, uniqueChannelName } from '@/lib/supabase/hooks';
+import { useFeedPosts } from '@/lib/hooks';
+import { useRealtime } from '@/lib/realtime/client';
 import WelcomeBar from '@/components/shared/WelcomeBar';
 import StatCard from '@/components/shared/StatCard';
 import DataTable from '@/components/shared/DataTable';
@@ -16,8 +16,9 @@ import AnnouncementsPage from '@/components/shared/AnnouncementsSection';
 import { apiFetch, getTimetableTimeGrid, PERSISTED_PERIOD_LABELS, PERSISTED_LUNCH_LABEL } from '@/components/shared/api';
 import { useSession } from '@/components/shared/session';
 import { useMyProfile } from '@/components/shared/useMyProfile';
+import { useUserSettings } from '@/components/shared/useUserSettings';
 import { initialsOf } from '@/components/shared/useUniversityPeople';
-import type { StudentRecord, AttendanceRecord, ScheduleRecord, AcademicTermRecord } from '@/components/shared/api';
+import type { StudentRecord, AttendanceRecord, ScheduleRecord } from '@/components/shared/api';
 import { useUniversityData } from '@/components/shared/useUniversityData';
 import {
   GraduationCap, BookOpen, ClipboardCheck, CalendarCheck, CalendarDays,
@@ -97,7 +98,10 @@ function buildDayCells(schedules: ScheduleRecord[]): (StudentDayCell | null)[] {
       const cur = merged[seg.row] ?? { text: [], sub: [], span: 0 };
       if (!cur.text.includes(s.courseCode)) cur.text.push(s.courseCode);
       if (s.staffName && !cur.sub.includes(s.staffName)) cur.sub.push(s.staffName);
-      if (s.roomNumber && !cur.sub.includes(`Room ${s.roomNumber}`)) cur.sub.push(`Room ${s.roomNumber}`);
+      const roomTag = s.roomNumber
+        ? `${s.meetingType === 'LAB' ? 'Lab Room' : 'Section Room'}: ${s.roomNumber}`
+        : 'Room not assigned';
+      if (!cur.sub.includes(roomTag)) cur.sub.push(roomTag);
       cur.span = Math.max(cur.span, seg.span);
       merged[seg.row] = cur;
     }
@@ -117,8 +121,7 @@ function buildDayCells(schedules: ScheduleRecord[]): (StudentDayCell | null)[] {
 }
 
 export function Dashboard() {
-  const supabase = useSupabase();
-  const feed = useFeedPosts(supabase).posts;
+  const feed = useFeedPosts().posts;
 
   return (
     <div>
@@ -186,15 +189,16 @@ export function TimetableSection() {
     };
   }, []);
 
+  const [studentInfo, setStudentInfo] = useState<StudentRecord | null>(null);
   const { data: schedules, loading, error } = useUniversityData<ScheduleRecord[]>(
     useCallback(async () => {
-      const students = await apiFetch<StudentRecord[]>('/api/students');
-      const self = students.find((s) => s.email === me);
+      const self = await apiFetch<StudentRecord>('/api/students/me').catch(async () => {
+        const students = await apiFetch<StudentRecord[]>('/api/students');
+        return students.find((s) => s.email === me) ?? null;
+      });
       if (!self) return [];
-      const terms = await apiFetch<AcademicTermRecord[]>('/api/terms');
-      const active = terms.find((t) => t.status === 'ACTIVE');
-      if (!active) return [];
-      return apiFetch<ScheduleRecord[]>(`/api/students/${self.studentId}/schedules?termId=${active.termId}`);
+      setStudentInfo(self);
+      return apiFetch<ScheduleRecord[]>(`/api/students/${self.studentId}/schedules`);
     }, [me])
   );
 
@@ -212,7 +216,10 @@ export function TimetableSection() {
   return (
     <div>
       <h1 style={{ fontSize: 26, fontWeight: 700, color: 'var(--accent)', marginBottom: 4 }}>Timetable</h1>
-      <p style={{ fontSize: 14, color: 'var(--text-light)', marginBottom: 20 }}>Your weekly lecture and lab schedule</p>
+      <p style={{ fontSize: 14, color: 'var(--text-light)', marginBottom: 20 }}>
+        Your weekly lecture and lab schedule
+        {studentInfo ? ` · Semester ${studentInfo.semesterNo} · ${studentInfo.majorCode} · Section ${studentInfo.sectionName}` : ''}
+      </p>
       {loading && !schedules && <div style={{ fontSize: 12, color: 'var(--text-lighter)', marginBottom: 12 }}>Loading...</div>}
       {error && !schedules && <div style={{ fontSize: 12, color: 'var(--warning)', marginBottom: 12 }}>University server unreachable — retrying…</div>}
       <div className="bg-base-100 backdrop-blur-xl" style={cardStyle}>
@@ -346,35 +353,23 @@ function CourseInfoPanel({ schedules }: { schedules: ScheduleRecord[] }) {
 }
 
 export function ExamResultsSection() {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const me = session?.email ?? '';
 
   const [results, setResults] = useState<ExamResultRecord[] | null>(null);
   const [viewer, setViewer] = useState<ExamResultRecord | null>(null);
-  const seenRef = useRef<Set<string>>(new Set());
 
   const load = useCallback(async () => {
-    const { data: batches } = await supabase
-      .from('exam_result_batches')
-      .select('id')
-      .eq('status', 'PUBLISHED');
-    const published = ((batches ?? []) as Array<{ id: string }>).map((b) => b.id);
-
-    let query = supabase
-      .from('exam_results')
-      .select('id, roll_number, year, semester, file_name, file_url, storage_path, created_at')
-      .eq('recipient_email', me)
-      .order('created_at', { ascending: false })
-      .limit(100);
-    if (published.length > 0) {
-      query = query.or(`batch_id.in.(${published.join(',')}),batch_id.is.null`);
-    } else {
-      query = query.is('batch_id', null);
+    try {
+      const res = await fetch('/api/exam-results?scope=mine', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const rows = (await res.json()) as ExamResultRecord[];
+      setResults(rows);
+    } catch (error) {
+      console.error('Exam results fetch error:', error);
+      setResults((prev) => prev ?? []);
     }
-    const { data } = await query;
-    setResults((data as unknown as ExamResultRecord[] | null) ?? []);
-  }, [supabase, me]);
+  }, []);
 
   useEffect(() => {
     if (!me) return;
@@ -382,28 +377,9 @@ export function ExamResultsSection() {
     void load();
   }, [me, load]);
 
-  useEffect(() => {
-    if (!me) return;
-    const channel = supabase
-      .channel(uniqueChannelName('exam-results:mine'))
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'exam_results', filter: `recipient_email=eq.${me}` },
-        (payload) => {
-          const rec = payload.new as unknown as ExamResultRecord;
-          if (!rec || seenRef.current.has(rec.id)) return;
-          seenRef.current.add(rec.id);
-          void load();
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'exam_result_batches' },
-        () => { void load(); }
-      )
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
-  }, [supabase, me, load]);
+  // Reload when a new result lands or a batch is published/updated/removed.
+  useRealtime<{ batch_id: string }>('exam-result:new', () => { void load(); });
+  useRealtime<{ batch_id: string; action: string; status: string }>('exam-result:batch', () => { void load(); });
 
   const grouped = useMemo(() => {
     const groups = new Map<string, ExamResultRecord[]>();
@@ -623,15 +599,33 @@ export function SettingsSection() {
   const [settingsTab, setSettingsTab] = useState('Profile');
   const { user: session } = useSession();
   const { profile, loading } = useMyProfile();
+  const {
+    settings: userSettings,
+    loading: settingsLoading,
+    savingProfile,
+    savingNotifications,
+    setProfileField,
+    setNotification,
+    cancelProfile,
+    saveProfile,
+    saveNotifications,
+  } = useUserSettings();
   const me = session?.email ?? '';
   const name = profile?.name || session?.name || 'User';
+
+  const notifToggles = [
+    { key: 'push', label: 'Push Notifications', desc: 'Receive push notifications on your device' },
+    { key: 'emailDigest', label: 'Email Digest', desc: 'Receive daily email digest of updates' },
+    { key: 'messageAlerts', label: 'Message Alerts', desc: 'Get notified when you receive new messages' },
+    { key: 'eventReminders', label: 'Event Reminders', desc: 'Get reminders about upcoming events' },
+  ] as const;
 
   return (
     <div>
       <h1 style={{ fontSize: 26, fontWeight: 700, color: 'var(--accent)', marginBottom: 4 }}>Settings</h1>
       <p style={{ fontSize: 14, color: 'var(--text-light)', marginBottom: 20 }}>Manage your account and preferences</p>
       <div style={{ display: 'flex', gap: 4, marginBottom: 18, borderBottom: '1px solid var(--surface)' }}>
-        {['Profile', 'Security', 'Appearance', 'Blocked'].map(t => (
+        {['Profile', 'Notifications', 'Security', 'Appearance', 'Blocked'].map(t => (
           <button key={t} onClick={() => setSettingsTab(t)}
             style={{ padding: '12px 16px', fontSize: 13, fontWeight: 600, color: settingsTab === t ? 'var(--primary)' : 'var(--text-light)', cursor: 'pointer', borderBottom: '2.5px solid transparent', borderBottomColor: settingsTab === t ? 'var(--primary)' : 'transparent', background: 'none', borderTop: 'none', borderLeft: 'none', borderRight: 'none' }}>{t}</button>
         ))}
@@ -654,29 +648,55 @@ export function SettingsSection() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
                 <div style={{ marginBottom: 16 }}>
                   <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Full Name</label>
-                  <input type="text" defaultValue={name} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                  <input type="text" value={name} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
                 </div>
                 <div style={{ marginBottom: 16 }}>
                   <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Email Address</label>
-                  <input type="email" defaultValue={me} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                  <input type="email" value={me} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
                 </div>
                 <div style={{ marginBottom: 16 }}>
                   <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Roll Number</label>
-                  <input type="text" defaultValue={profile?.rollNo || ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                  <input type="text" value={profile?.rollNo || ''} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
                 </div>
                 <div style={{ marginBottom: 16 }}>
                   <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Phone Number</label>
-                  <input type="text" defaultValue={profile?.phone || ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                  <input type="tel" value={userSettings.profile.phone} onChange={(e) => setProfileField('phone', e.target.value)} placeholder={profile?.phone || 'Enter a phone number'} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
                 </div>
               </div>
             )}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 18, borderTop: '1px solid var(--surface)' }}>
-              <button style={{ background: 'transparent', color: 'var(--text-light)', border: 'none', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 18, borderTop: '1px solid var(--surface)', alignItems: 'center' }}>
+              {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+              <button onClick={cancelProfile} disabled={savingProfile} style={{ background: 'transparent', color: 'var(--text-light)', border: 'none', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
                 onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--surface)'; e.currentTarget.style.color = 'var(--primary)'; }}
                 onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = 'var(--text-light)'; }}>Cancel</button>
-              <button style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)' }}
+              <button onClick={() => void saveProfile()} disabled={savingProfile || settingsLoading} style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', opacity: savingProfile || settingsLoading ? 0.6 : 1 }}
                 onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-1px)'; e.currentTarget.style.boxShadow = '0 6px 20px rgba(35, 96, 138,0.4)'; }}
-                onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = '0 4px 14px rgba(35, 96, 138,0.3)'; }}>Save Changes</button>
+                onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = '0 4px 14px rgba(35, 96, 138,0.3)'; }}>{savingProfile ? 'Saving...' : 'Save Changes'}</button>
+            </div>
+          </div>
+        </div>
+      ) : settingsTab === 'Notifications' ? (
+        <div className="bg-base-100 backdrop-blur-xl" style={cardStyle}>
+          <div style={{ padding: '24px 28px' }}>
+            <h3 style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', marginBottom: 16 }}>Notification Preferences</h3>
+            {notifToggles.map(({ key, label, desc }) => (
+              <div key={key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 0', borderBottom: '1px solid var(--divider)' }}>
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--accent)' }}>{label}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-lighter)', marginTop: 2 }}>{desc}</div>
+                </div>
+                <button onClick={() => setNotification(key, !userSettings.notifications[key])}
+                  style={{ width: 44, height: 24, borderRadius: 12, border: 'none', cursor: 'pointer', position: 'relative', transition: 'all 0.2s', background: userSettings.notifications[key] ? 'var(--primary)' : 'var(--surface-hover)' }}>
+                  <div style={{ width: 18, height: 18, borderRadius: '50%', background: '#fff', position: 'absolute', top: 3, transition: 'all 0.2s', left: userSettings.notifications[key] ? 24 : 3, boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
+                </button>
+              </div>
+            ))}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10, paddingTop: 18 }}>
+              {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+              <button onClick={() => void saveNotifications()} disabled={savingNotifications || settingsLoading}
+                style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', opacity: savingNotifications || settingsLoading ? 0.6 : 1 }}>
+                {savingNotifications ? 'Saving...' : 'Save Preferences'}
+              </button>
             </div>
           </div>
         </div>

@@ -87,7 +87,15 @@ export function DepartmentCoursesSection() {
       ]);
       setCourses(list);
       setMajors(all.filter((mj) => mj.unitId === current.unitId || RELATED_MAJOR_CODES.includes(mj.majorCode)));
-      setSemesters(sem);
+      const seenSem = new Set<number>();
+      const uniqueSem: SemesterRecord[] = [];
+      for (const s of [...sem].sort((a, b) => a.semesterNo - b.semesterNo)) {
+        if (!seenSem.has(s.semesterNo)) {
+          seenSem.add(s.semesterNo);
+          uniqueSem.push(s);
+        }
+      }
+      setSemesters(uniqueSem);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Could not load courses');
     } finally {
@@ -100,7 +108,9 @@ export function DepartmentCoursesSection() {
     load();
   }, [load]);
 
-  const isHod = staff ? staff.positions.includes('HOD') : false;
+  const isHod = staff
+    ? staff.positions.some((p) => p.trim().toUpperCase() === 'HOD')
+    : false;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

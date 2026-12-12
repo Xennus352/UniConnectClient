@@ -2,20 +2,20 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { Newspaper } from 'lucide-react';
 import FeedComposer from './FeedComposer';
 import FeedPost from './FeedPost';
-import { useSupabase } from '@/utils/supabase/client';
-import { useFeedPosts } from '@/lib/supabase/hooks';
+import { useFeedPosts } from '@/lib/hooks';
 import { useSession } from './session';
-import type { Post } from '@/lib/supabase/hooks';
+import type { Post } from '@/lib/hooks';
 
 export default function FeedSection() {
-  const supabase = useSupabase();
   const router = useRouter();
   const { user: session } = useSession();
-  const { posts, loading, loadingMore, hasMore, loadMore, hasError, refresh } = useFeedPosts(supabase);
+  const { posts, loading, loadingMore, hasMore, loadMore, hasError, refresh } = useFeedPosts();
   const sentinelRef = useRef<HTMLDivElement>(null);
 
+  const [composerOpen, setComposerOpen] = useState(false);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [blinkId, setBlinkId] = useState<string | null>(null);
   const [injected, setInjected] = useState<Post[]>([]);
@@ -75,29 +75,39 @@ export default function FeedSection() {
     if (!id || !posts) return;
     if (posts.some((p) => p.id === id) || injected.some((p) => p.id === id)) return;
     const fetchPost = async () => {
-      const { data } = (await supabase
-        .from('posts')
-        .select('*')
-        .eq('id', id)
-        .maybeSingle()) as unknown as { data: Post | null };
+      const res = await fetch(`/api/posts/${id}`, { cache: 'no-store' });
+      const data = (res.ok ? await res.json() : null) as Post | null;
       if (data && data.status !== 'approved') return;
       if (data) setInjected((prev) => (prev.some((p) => p.id === data.id) ? prev : [...prev, data]));
     };
-    fetchPost();
-  }, [posts, injected, focusId, supabase]);
+    void fetchPost();
+  }, [posts, injected, focusId]);
 
   const displayPosts = useMemo(() => {
-    let base = injected.length === 0 ? posts ?? [] : [...injected, ...(posts ?? [])].sort((a, b) => b.created_at - a.created_at);
-    if (hashtag) {
-      base = base.filter((p) =>
-        Array.isArray(p.tags) &&
-        (p.tags as { label?: string }[]).some((t) =>
-          (t.label ?? '').replace(/^#/, '').toLowerCase() === hashtag.toLowerCase()
-        )
+    const isAnnouncement = (p: Post) =>
+      Array.isArray(p.tags) &&
+      (p.tags as { label?: string }[]).some(
+        (t) => (t.label ?? '').replace(/^#/, '').trim().toLowerCase() === 'announcement'
       );
+
+    let base =
+      injected.length === 0
+        ? posts ?? []
+        : [...injected, ...(posts ?? [])].sort((a, b) => b.created_at - a.created_at);
+    if (hashtag) {
+      base = base.filter(
+        (p) =>
+          Array.isArray(p.tags) &&
+          (p.tags as { label?: string }[]).some(
+            (t) => (t.label ?? '').replace(/^#/, '').toLowerCase() === hashtag.toLowerCase()
+          )
+      );
+    } else {
+      // Announcements belong exclusively in the Announcements section, not the general Feed.
+      base = base.filter((p) => p.id === focusId || !isAnnouncement(p));
     }
     return base;
-  }, [posts, injected, hashtag]);
+  }, [posts, injected, hashtag, focusId]);
 
   useEffect(() => {
     const el = sentinelRef.current;
@@ -113,70 +123,121 @@ export default function FeedSection() {
   }, [hasMore, loadMore]);
 
   return (
-    <div className="max-w-[860px] mx-auto">
-      <FeedComposer avatarInitials={session?.initials} />
-      {hashtag && (
-        <div
-          className="flex items-center justify-between gap-2 mb-4 px-4 py-2.5 bg-base-100 backdrop-blur-xl"
-          style={{ borderRadius: 'var(--radius-md)', border: '1.5px solid rgba(40, 114, 161, 0.5)', boxShadow: 'var(--shadow-sm)' }}
-        >
-          <div className="flex items-center gap-2" style={{ fontSize: 13, fontWeight: 600, color: 'var(--primary)' }}>
-            <span>#{hashtag}</span>
-            <span style={{ color: 'var(--text-light)', fontWeight: 500, fontSize: 12 }}>
-              — {displayPosts.length} {displayPosts.length === 1 ? 'post' : 'posts'}
+    <div>
+      {/* Header Row matching Announcements */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+        <div>
+          <h1
+            className="text-2xl sm:text-3xl font-bold tracking-tight flex items-center gap-2.5"
+            style={{ color: 'var(--text)' }}
+          >
+            <span
+              className="w-9 h-9 rounded-2xl inline-flex items-center justify-center shrink-0"
+              style={{
+                background: 'var(--tag-announcement-bg)',
+                color: 'var(--primary)',
+                border: '1px solid var(--glass-border)',
+              }}
+            >
+              <Newspaper size={18} />
             </span>
-          </div>
-          <button
-            onClick={clearHashtag}
-            className="cursor-pointer border-none"
-            style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-light)', background: 'none', padding: '4px 8px', borderRadius: 'var(--radius-sm)' }}
-            onMouseEnter={(e) => { e.currentTarget.style.color = 'var(--primary)'; }}
-            onMouseLeave={(e) => { e.currentTarget.style.color = 'var(--text-light)'; }}
-          >
-            Clear ✕
-          </button>
+            Campus Feed
+          </h1>
+          <p className="text-sm mt-1" style={{ color: 'var(--text-light)' }}>
+            Share campus updates, questions, and Lost &amp; Found
+          </p>
         </div>
-      )}
-      {loading && (
-        <div className="text-center py-12">
-          <span className="loading loading-spinner loading-md" style={{ color: 'var(--primary)' }} />
-          <p className="mt-2 text-sm" style={{ color: 'var(--text-lighter)' }}>Loading feed...</p>
-        </div>
-      )}
-      {hasError && !loading && (
-        <div className="text-center py-12" style={{ color: 'var(--text-light)' }}>
-          <p className="text-sm mb-4">Could not load the feed — check your connection and try again.</p>
-          <button
-            onClick={refresh}
-            className="btn btn-sm text-white border-none"
-            style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
-          >
-            Retry
-          </button>
-        </div>
-      )}
-      {displayPosts.length === 0 && !loading && !hasError && (
-        <div className="text-center py-12" style={{ color: 'var(--text-lighter)' }}>
-          <p className="text-sm">{hashtag ? `No posts with #${hashtag} yet.` : 'No posts yet — be the first to share something with the university.'}</p>
-        </div>
-      )}
-      <div className="flex flex-col gap-4">
-        {displayPosts.map((post) => (
-          <div
-            key={post.id}
-            id={`post-${post.id}`}
-            className={`bg-base-100 backdrop-blur-xl ${blinkId === post.id ? 'notif-blink' : ''}`}
-            style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden' }}
-          >
-            <FeedPost post={post} />
-          </div>
-        ))}
       </div>
-      {hasMore && (
-        <div ref={sentinelRef} className="text-center py-6 text-xs" style={{ color: 'var(--text-lighter)' }}>
-          {loadingMore ? 'Loading more...' : 'Scroll for more'}
+
+      <div style={{ maxWidth: '860px', margin: '0 auto' }}>
+        <FeedComposer
+          avatarInitials={session?.initials}
+          open={composerOpen}
+          onOpenChange={setComposerOpen}
+          onPosted={refresh}
+        />
+
+        {hashtag && (
+          <div
+            className="liquid-glass-card flex items-center justify-between gap-2 mb-4 px-4 py-2.5"
+            style={{ borderRadius: 'var(--radius-md)' }}
+          >
+            <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: 'var(--primary)' }}>
+              <span>#{hashtag}</span>
+              <span className="text-xs font-medium" style={{ color: 'var(--text-light)' }}>
+                — {displayPosts.length} {displayPosts.length === 1 ? 'post' : 'posts'}
+              </span>
+            </div>
+            <button
+              onClick={clearHashtag}
+              className="cursor-pointer border-none text-xs font-semibold px-2 py-1 rounded-lg"
+              style={{ color: 'var(--text-light)', background: 'none' }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.color = 'var(--primary)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.color = 'var(--text-light)';
+              }}
+            >
+              Clear ✕
+            </button>
+          </div>
+        )}
+
+        {loading && (
+          <div className="text-center py-12">
+            <span className="loading loading-spinner loading-md" style={{ color: 'var(--primary)' }} />
+            <p className="mt-2 text-sm" style={{ color: 'var(--text-lighter)' }}>
+              Loading feed...
+            </p>
+          </div>
+        )}
+
+        {hasError && !loading && (
+          <div className="liquid-glass-card rounded-2xl p-6 text-center">
+            <p className="text-sm mb-4" style={{ color: 'var(--text-light)' }}>
+              Could not load the feed — check your connection and try again.
+            </p>
+            <button onClick={refresh} className="btn btn-primary btn-sm rounded-full px-5">
+              Retry
+            </button>
+          </div>
+        )}
+
+        {displayPosts.length === 0 && !loading && !hasError && (
+          <div className="liquid-glass-card rounded-2xl p-8 text-center">
+            <Newspaper
+              size={28}
+              className="mx-auto mb-2"
+              style={{ color: 'var(--text-lighter)', opacity: 0.6 }}
+            />
+            <p className="text-sm" style={{ color: 'var(--text-light)' }}>
+              {hashtag
+                ? `No posts with #${hashtag} yet.`
+                : 'No posts yet — be the first to share something with the university.'}
+            </p>
+          </div>
+        )}
+
+        <div className="flex flex-col gap-4">
+          {displayPosts.map((post) => (
+            <div
+              key={post.id}
+              id={`post-${post.id}`}
+              className={`liquid-glass-card overflow-hidden ${blinkId === post.id ? 'notif-blink' : ''}`}
+              style={{ borderRadius: 'var(--radius-lg)' }}
+            >
+              <FeedPost post={post} />
+            </div>
+          ))}
         </div>
-      )}
+
+        {hasMore && (
+          <div ref={sentinelRef} className="text-center py-6 text-xs" style={{ color: 'var(--text-lighter)' }}>
+            {loadingMore ? 'Loading more...' : 'Scroll for more'}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -2,13 +2,10 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { Users, Search, Download, X, Loader2 } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
+import { useRealtime } from '@/lib/realtime/client';
 import { useUniversityRaw, initialsOf } from './useUniversityPeople';
 import type { StudentRecord } from './api';
-import type { Database } from '@/utils/supabase/types';
-
-type EventRow = Database['public']['Tables']['events']['Row'];
-type RegistrationRow = Database['public']['Tables']['event_registrations']['Row'];
+import type { EventRow, EventRegistration } from '@/lib/types';
 
 interface RosterEntry {
   id: string;
@@ -23,7 +20,6 @@ const formatDate = (ts: number) =>
 const csvCell = (v: string) => `"${v.replace(/"/g, '""')}"`;
 
 export default function EventRosterModal({ event, onClose }: { event: EventRow; onClose: () => void }) {
-  const supabase = useSupabase();
   const { students } = useUniversityRaw();
   const [entries, setEntries] = useState<RosterEntry[] | null>(null);
   const [search, setSearch] = useState('');
@@ -37,66 +33,45 @@ export default function EventRosterModal({ event, onClose }: { event: EventRow; 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      const { data, error } = await supabase
-        .from('event_registrations')
-        .select('id, user_email, user_name, created_at')
-        .eq('event_id', event.id)
-        .order('created_at', { ascending: false });
-      if (error) {
-        console.error('Roster fetch error:', {
-          message: error.message,
-          details: error.details,
-          hint: error.hint,
-          code: error.code,
-          raw: error,
-        });
+      try {
+        const res = await fetch(`/api/events/${event.id}/register`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as EventRegistration[];
+        if (cancelled) return;
+        setEntries(
+          [...data]
+            .sort((a, b) => b.created_at - a.created_at)
+            .map((r) => ({ id: r.id, user_email: r.user_email, user_name: r.user_name, created_at: r.created_at }))
+        );
+      } catch (error) {
+        console.error('Roster fetch error:', error);
         if (!cancelled) setEntries([]);
-        return;
       }
-      if (!cancelled) setEntries((data ?? []) as RosterEntry[]);
     };
     void load();
+    return () => { cancelled = true; };
+  }, [event.id]);
 
-    const channel = supabase
-      .channel(`event-roster:${event.id}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'event_registrations', filter: `event_id=eq.${event.id}` },
-        (payload) => {
-          setEntries((prev) => {
-            if (!prev) return prev;
-            if (payload.eventType === 'INSERT') {
-              const row = payload.new as Partial<RegistrationRow>;
-              if (!row.id || prev.some((e) => e.id === row.id)) return prev;
-              return [
-                { id: row.id, user_email: row.user_email ?? '', user_name: row.user_name ?? '', created_at: row.created_at ?? Date.now() },
-                ...prev,
-              ];
-            }
-            if (payload.eventType === 'DELETE') {
-              const old = payload.old as Partial<RegistrationRow>;
-              return prev.filter((e) => e.id !== old.id);
-            }
-            if (payload.eventType === 'UPDATE') {
-              const row = payload.new as Partial<RegistrationRow>;
-              return prev.map((e) =>
-                e.id === row.id
-                  ? {
-                      ...e,
-                      user_email: row.user_email ?? e.user_email,
-                      user_name: row.user_name ?? e.user_name,
-                      created_at: row.created_at ?? e.created_at,
-                    }
-                  : e
-              );
-            }
-            return prev;
-          });
+  useRealtime<{ event_id: string; action: 'add' | 'remove'; registration?: EventRegistration; user_email?: string }>(
+    'event:registered',
+    (payload) => {
+      if (payload?.event_id !== event.id) return;
+      setEntries((prev) => {
+        if (!prev) return prev;
+        if (payload.action === 'add') {
+          const row = payload.registration;
+          if (!row?.id || prev.some((e) => e.id === row.id)) return prev;
+          return [
+            { id: row.id, user_email: row.user_email ?? '', user_name: row.user_name ?? '', created_at: row.created_at ?? Date.now() },
+            ...prev,
+          ];
         }
-      )
-      .subscribe();
-    return () => { cancelled = true; supabase.removeChannel(channel); };
-  }, [supabase, event.id]);
+        const email = (payload.user_email ?? '').toLowerCase();
+        if (!email) return prev;
+        return prev.filter((e) => e.user_email.toLowerCase() !== email);
+      });
+    }
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

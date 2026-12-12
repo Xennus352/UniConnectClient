@@ -2,9 +2,10 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent as DragEvt, ReactNode } from 'react';
-import { useSupabase } from '@/utils/supabase/client';
+import { useSession } from '@/components/shared/session';
 import { RollCallHistorySection } from '@/components/lecturer/RollCallHistory';
-import { useFeedPosts, useConversations } from '@/lib/supabase/hooks';
+import RollCallExportButton from '@/components/shared/RollCallExportButton';
+import { useFeedPosts, useConversations } from '@/lib/hooks';
 import WelcomeBar from '@/components/shared/WelcomeBar';
 import StatCard from '@/components/shared/StatCard';
 import MessageItem from '@/components/shared/MessageItem';
@@ -14,29 +15,31 @@ import ThemeSwitcher from '@/components/shared/ThemeSwitcher';
 import FeedPost from '@/components/shared/FeedPost';
 import LostFoundPage from '@/components/shared/LostFoundSection';
 import AnnouncementsPage from '@/components/shared/AnnouncementsSection';
-import { useSession } from '@/components/shared/session';
 import { useMyProfile } from '@/components/shared/useMyProfile';
+import { useUserSettings } from '@/components/shared/useUserSettings';
 import { toast } from 'sonner';
 import {
   BookOpen, ClipboardList, Megaphone, CalendarCheck,
   CalendarDays,
   Search, MessageSquare, Newspaper,
-  Filter, Download, Plus, Check, X, Eye, Users, Ban,
+  Plus, Check, X, Eye, Users, Ban,
   ArrowLeft, CalendarCog, Clock, Loader2, Lock, Unlock,
   RefreshCw, Trash2, GripVertical, Play, CheckCircle2,
   AlertTriangle, Radio, UserPlus, ChevronDown, Timer,
+  RotateCcw,
   XCircle, Blocks, Layers, ShieldCheck, Send, Move,
-  ClipboardCheck,
+  ClipboardCheck, Download,
   History, Undo2, Redo2,
-  DoorOpen,
+  DoorOpen, Pencil, FileSpreadsheet,
 } from 'lucide-react';
 import Link from 'next/link';
 import { fmt12h, fmtRange12 } from '@/components/shared/time';
 import { useRouter } from 'next/navigation';
-import type { StudentData, RollCallData } from '@/components/shared/types';
+import type { StudentData } from '@/components/shared/types';
 import {
   apiFetch, markAttendance,
   getRollCallMySchedule, ensureRollCallSession, getRollCallStudents,
+  getTerms,
 } from '@/components/shared/api';
 import type {
   RollCallSchedule, RollCallStudentsResponse,
@@ -46,14 +49,17 @@ import {
   getGeneration,
   getGenerationManage,
   getGenerationScope,
+  getGenerationScopeForGeneration,
   getGenerationSchedules,
   getGenerationLobbies,
   getGenerations,
   getExamTypes,
   getCourses,
+  getOrganizationalUnits,
   getTeachingGroups,
   createTeachingGroup,
   addTeachingGroupMembers,
+  updateTeachingGroup,
   deleteTeachingGroup,
   getTeachingAssignments,
   getPublishedSchedules,
@@ -62,6 +68,7 @@ import {
   heartbeatTimetableLock,
   releaseTimetableLock,
   generateTimetable,
+  validateTimetableCmr,
   publishGeneration,
   prepareSnapshot,
   cancelGeneration,
@@ -81,23 +88,30 @@ import {
   PERSISTED_LUNCH_LABEL,
 } from '@/components/shared/api';
 import type {
-  AcademicTermRecord, AttendanceRecord, ClassSessionRecord,
+  AcademicTermRecord,
   StaffRecord, GenerationStatus,
   GenerationManageResponse, GenerationScopeSemester, GenerationSessionResponse,
   ExamTypeResponse, ScheduleResponse, TeachingGroupResponse,
   TeachingAssignmentResponse, TimetableLobbyResponse, TimetableLockResponse,
-  CourseRecord, StudentRecord,
+  CourseRecord, StudentRecord, CmrValidationResult, OrganizationalUnitRecord,
 } from '@/components/shared/api';
 import { useUniversityData } from '@/components/shared/useUniversityData';
-import { useTimetableRealtime, useTimetableRealtimeGeneration, TIMETABLE_REALTIME_EVENTS } from '@/lib/supabase/useTimetableRealtime';
+import { roomCaption, roomOnlyCaption } from '@/components/shared/timetableRooms';
+import { semestersOfTermIn, termLabelOf, academicYearLabel, filterDisplayTerms } from '@/components/shared/terms';
+import {
+  groupLabRows,
+  LabScheduleGrids,
+  type LabGroupMode,
+} from '@/components/shared/LabGrid';
+import { useTimetableRealtime, useTimetableRealtimeGeneration, TIMETABLE_REALTIME_EVENTS } from '@/lib/useTimetableRealtime';
+import { pickDefaultTerm } from '@/lib/terms';
 import CourseRequirementsPanel from '@/components/lecturer/CourseRequirementsPanel';
+import CurriculumExcelImportModal from '@/components/shared/CurriculumExcelImportModal';
 export { default as FeedSection } from '@/components/shared/FeedSection';
 export { default as MessagesSection } from '@/components/shared/MessagesSection';
 export { default as ActivitySection } from '@/components/shared/ActivitySection';
 
 import BlockedSection from '@/components/shared/BlockedSection';
-
-type RollCallRow = RollCallData & { studentId: string };
 
 function initialsOf(name: string): string {
   return name.split(/\s+/).slice(0, 2).map((w) => (w[0] || '').toUpperCase()).join('');
@@ -115,12 +129,11 @@ function timeLabel(ts: number): string {
 }
 
 export function Dashboard() {
-  const supabase = useSupabase();
   const [feedTab, setFeedTab] = useState('latest');
-  const { posts, loading: postsLoading } = useFeedPosts(supabase);
+  const { posts } = useFeedPosts();
   const { user: session } = useSession();
   const me = session?.email ?? '';
-  const { conversations, loading: convLoading } = useConversations(supabase, me);
+  const { conversations } = useConversations(me);
 
   return (
     <div>
@@ -491,13 +504,23 @@ export function StudentsSection() {
   );
 }
 
-export function RollCallSection({ mode = 'today', onViewHistory }: {
+export function RollCallSection({ mode = 'today', onViewHistory, scope = 'own', allowExport = false }: {
   mode?: 'today' | 'schedules';
   onViewHistory?: (scheduleId: string, month: string) => void;
+  /** `all` = admin mode: every published schedule of every major. */
+  scope?: 'own' | 'all';
+  /** Show the Excel export action inside the attendance modal. */
+  allowExport?: boolean;
 } = {}) {
   const isSchedulesMode = mode === 'schedules';
+  const scopeAll = scope === 'all';
   const [schedules, setSchedules] = useState<RollCallSchedule[] | null>(null);
+  const [majorCode, setMajorCode] = useState('');
+  const [semesterFilter, setSemesterFilter] = useState('');
+  const [termFilter, setTermFilter] = useState('');
+  const [terms, setTerms] = useState<AcademicTermRecord[]>([]);
   const [scheduleId, setScheduleId] = useState<string>('');
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalPhase, setModalPhase] = useState<'confirm' | 'form'>('confirm');
   const [modalLoading, setModalLoading] = useState(false);
@@ -525,22 +548,78 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
 
   useEffect(() => {
     let alive = true;
-    getRollCallMySchedule()
+    getRollCallMySchedule({ all: scopeAll })
       .then((list) => { if (alive) setSchedules(list); })
       .catch((e) => { if (alive) setError(e instanceof Error ? e.message : 'Failed to load schedule'); });
     return () => { alive = false; };
-  }, []);
+  }, [scopeAll]);
+
+  // The academic terms are only needed for the admin filter labels.
+  useEffect(() => {
+    if (!scopeAll) return;
+    let alive = true;
+    getTerms()
+      .then((list) => { if (alive) setTerms(list); })
+      .catch(() => { /* the filter falls back to the raw term id */ });
+    return () => { alive = false; };
+  }, [scopeAll]);
+
+  // Admin scope can see every major / semester / term: the filters narrow the
+  // visible list before the course -> day -> date cascade resolves.
+  const majorCodes = useMemo(
+    () => [...new Set((schedules ?? [])
+      .map((s) => s.majorCode)
+      .filter((m): m is string => !!m))].sort(),
+    [schedules]);
+  const termOptions = useMemo(() => {
+    // Every academic term is offered — a term without a published timetable
+    // simply has no rows (its semester rule still applies to the filter).
+    const ids = new Set<string>();
+    for (const s of schedules ?? []) if (s.termId) ids.add(s.termId);
+    for (const t of terms) ids.add(t.termId);
+    return [...ids].sort();
+  }, [schedules, terms]);
+  // The Semester filter follows the picked Term: a Midterm term offers the
+  // odd semesters (1, 3, 5, 7), a Final term the even ones (2, 4, 6, 8) and
+  // a regular term every semester it publishes. "All terms" offers every
+  // published semester.
+  const semesterOptions = useMemo(() => {
+    const published = [...new Set((schedules ?? [])
+      .filter((s) => !termFilter || (s.termId ?? '') === termFilter)
+      .map((s) => s.semesterNo)
+      .filter((n): n is number => typeof n === 'number'))].sort((a, b) => a - b);
+    if (!termFilter) return published;
+    const record = terms.find((t) => t.termId === termFilter) ?? null;
+    return semestersOfTermIn(record, published);
+  }, [schedules, termFilter, terms]);
+  // A semester that the current term does not offer anymore resets the pick.
+  const effSemesterFilter = semesterOptions.map((no) => String(no)).includes(semesterFilter)
+    ? semesterFilter
+    : '';
+  const visibleSchedules = useMemo<RollCallSchedule[] | null>(() => {
+    if (schedules === null) return null;
+    let list = schedules;
+    if (scopeAll && majorCode) list = list.filter((s) => s.majorCode === majorCode);
+    if (scopeAll && effSemesterFilter) {
+      list = list.filter((s) => String(s.semesterNo ?? '') === effSemesterFilter);
+    }
+    if (scopeAll && termFilter) list = list.filter((s) => (s.termId ?? '') === termFilter);
+    return list;
+  }, [schedules, scopeAll, majorCode, effSemesterFilter, termFilter]);
+
+  /** Human label of an academic term id ("term-midterm-2026-2027"). */
+  const termLabel = (termId: string) => termLabelOf(termId, terms);
 
   // ---- Schedules-mode cascade (course -> day -> valid dates), all derived ----
   const courseCodes = useMemo(
-    () => [...new Set((schedules ?? []).map((s) => s.courseCode))].sort(),
-    [schedules]);
+    () => [...new Set((visibleSchedules ?? []).map((s) => s.courseCode))].sort(),
+    [visibleSchedules]);
   const effCourseCode = courseCodes.includes(selCourseCode)
     ? selCourseCode
     : (courseCodes[0] ?? '');
   const courseSchedules = useMemo(
-    () => (schedules ?? []).filter((s) => s.courseCode === effCourseCode),
-    [schedules, effCourseCode]);
+    () => (visibleSchedules ?? []).filter((s) => s.courseCode === effCourseCode),
+    [visibleSchedules, effCourseCode]);
   const courseDays = useMemo(
     () => [...new Set(courseSchedules.map((s) => s.dayOfWeek))].sort((a, b) => a - b),
     [courseSchedules]);
@@ -587,7 +666,7 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
   }, [isSchedulesMode, validDates, mOccurrence]);
 
   const selected = schedules?.find((s) => s.scheduleId === scheduleId) ?? null;
-  const todays = (schedules ?? []).filter((s) => s.dayName === todayName);
+  const todays = (visibleSchedules ?? []).filter((s) => s.dayName === todayName);
 
   // Two-phase modal: phase 'confirm' asks "Start Roll Call?" — creates
   // NOTHING. Clicking "Start" calls ensureSessionOn (create/reuse) THEN
@@ -600,6 +679,7 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
     setRows([]);
     setPage(1);
     setError(null);
+    setActiveSessionId(null);
     setModalPhase('confirm');
     setModalOpen(true);
   };
@@ -611,6 +691,7 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
     try {
       // 1. Create/reuse the session for schedule_id + occurrence date.
       const sess = await ensureRollCallSession(scheduleId, mOccurrence);
+      setActiveSessionId(sess.sessionId);
       // 2. Load students WITH existing attendance for that exact session.
       const data = await getRollCallStudents(scheduleId, sess.sessionId);
       setRoster(data);
@@ -668,6 +749,7 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
     setBusy(true); setError(null);
     try {
       const sess = await ensureRollCallSession(selected.scheduleId, mOccurrence);
+      setActiveSessionId(sess.sessionId);
       const existing = await getRollCallStudents(selected.scheduleId, sess.sessionId);
       const hasPrior = existing.students.some((st) => st.attendanceId);
       if (hasPrior && !forceUpdate) {
@@ -678,7 +760,7 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
       toast.success(forceUpdate ? 'Roll Call updated successfully.' : 'Roll Call submitted successfully.');
       setSubmittedInfo({ scheduleId: selected.scheduleId, month: mOccurrence.slice(0, 7) });
       setModalOpen(false);
-      const list = await getRollCallMySchedule();
+      const list = await getRollCallMySchedule({ all: scopeAll });
       setSchedules(list);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Submit failed');
@@ -710,6 +792,44 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
     if (onViewHistory) onViewHistory(sid, month);
   };
 
+  // -------------------------------------------------------------------------
+  // Excel export (admin mode): mirrors the live rows of the open session.
+  // -------------------------------------------------------------------------
+  const exportContext = useMemo(() => {
+    if (!allowExport || !selected || !roster || !activeSessionId || !mOccurrence) return null;
+    return {
+      courseCode: selected.courseCode || roster.courseCode || '',
+      courseName: roster.courseName ?? selected.courseName ?? '',
+      sectionName: selected.sectionNames.join('+') || roster.sectionNames.join('+'),
+      semesterNo: roster.semesterNo ?? selected.semesterNo,
+      sessionDate: mOccurrence,
+      sessionId: activeSessionId,
+      scheduleId: selected.scheduleId,
+    };
+  }, [allowExport, selected, roster, activeSessionId, mOccurrence]);
+
+  const exportStudents = useMemo(
+    () => rows.map((r) => ({
+      studentId: r.studentId,
+      rollNo: r.rollNo,
+      name: r.name,
+      year: '—',
+      present: r.present && r.checked.size > 0,
+      remark: r.remark || null,
+    })),
+    [rows]
+  );
+
+  const exportSlots = useMemo(
+    () => (roster?.slots ?? []).map((slot) => ({
+      slotId: slot.slotId,
+      periodNo: slot.periodNo,
+      startTime: slot.startTime,
+      endTime: slot.endTime,
+    })),
+    [roster]
+  );
+
   return (
     <div>
       <div className="flex items-center justify-between gap-3 flex-wrap mb-4">
@@ -735,22 +855,57 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
         )}
       </div>
 
-      {/* Schedules mode controls: Course / Teaching days / Month */}
-      {isSchedulesMode && (
+      {/* Schedules mode controls: Major / Semester / Term (admin) / Course / Month */}
+      {(isSchedulesMode || scopeAll) && (
         <div className="flex items-end gap-3 flex-wrap mb-4">
-          <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 2 }}>
-            Course
-            <select value={effCourseCode} onChange={(e) => { setSelCourseCode(e.target.value); setSelDay(null); }}
-              className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 160 }}>
-              {courseCodes.map((code) => <option key={code} value={code}>{code}</option>)}
-            </select>
-          </label>
-          <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 2 }}>
-            Month
-            <input type="month" value={occMonth}
-              onChange={(e) => { if (/^\d{4}-\d{2}$/.test(e.target.value)) setOccMonth(e.target.value); }}
-              className="btn btn-ghost btn-sm" style={{ border: '1.5px solid var(--surface-border)' }} />
-          </label>
+          {scopeAll && (
+            <>
+              <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 2 }}>
+                Major
+                <select value={majorCode}
+                  onChange={(e) => { setMajorCode(e.target.value); setSelCourseCode(''); setSelDay(null); }}
+                  className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 140 }}>
+                  <option value="">All majors</option>
+                  {majorCodes.map((code) => <option key={code} value={code}>{code}</option>)}
+                </select>
+              </label>
+              <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 2 }}>
+                Semester
+                <select value={effSemesterFilter}
+                  onChange={(e) => { setSemesterFilter(e.target.value); setSelCourseCode(''); setSelDay(null); }}
+                  className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 140 }}>
+                  <option value="">All semesters</option>
+                  {semesterOptions.map((no) => <option key={no} value={String(no)}>Semester {no}</option>)}
+                </select>
+              </label>
+              <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 2 }}>
+                Term
+                <select value={termFilter}
+                  onChange={(e) => { setTermFilter(e.target.value); setSelCourseCode(''); setSelDay(null); }}
+                  className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 170 }}>
+                  <option value="">All terms</option>
+                  {termOptions.map((id) => <option key={id} value={id}>{termLabel(id)}</option>)}
+                </select>
+              </label>
+            </>
+          )}
+          {isSchedulesMode && (
+            <>
+              <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 2 }}>
+                Course
+                <select value={effCourseCode} onChange={(e) => { setSelCourseCode(e.target.value); setSelDay(null); }}
+                  className="btn btn-ghost btn-sm cursor-pointer" style={{ border: '1.5px solid var(--surface-border)', minWidth: 160 }}>
+                  {courseCodes.map((code) => <option key={code} value={code}>{code}</option>)}
+                </select>
+              </label>
+              <label style={{ fontSize: 12, color: 'var(--text-light)', display: 'grid', gap: 2 }}>
+                Month
+                <input type="month" value={occMonth}
+                  onChange={(e) => { if (/^\d{4}-\d{2}$/.test(e.target.value)) setOccMonth(e.target.value); }}
+                  className="btn btn-ghost btn-sm" style={{ border: '1.5px solid var(--surface-border)' }} />
+              </label>
+            </>
+          )}
         </div>
       )}
 
@@ -770,7 +925,7 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
 
         {isSchedulesMode && courseDays.length === 0 && (
           <div style={{ padding: '14px 18px', fontSize: 13, color: 'var(--text-light)' }}>
-            No assigned courses available.
+            {scopeAll ? 'No courses available for this major.' : 'No assigned courses available.'}
           </div>
         )}
 
@@ -885,7 +1040,14 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
           <span className="badge badge-xs">{selected.sectionNames.join(' + ')}</span>
           <span className="badge badge-xs">{fmtRange12(selected.startTime, selected.endTime)}</span>
           <span className="badge badge-xs">{selected.periodCount} periods</span>
-          <span className="badge badge-xs">Click to open Roll Call</span>
+          <button
+            type="button"
+            onClick={() => openConfirm(selected.scheduleId, isSchedulesMode ? (effOccurrence || todayIso) : todayIso)}
+            className="badge badge-xs cursor-pointer"
+            style={{ background: 'var(--primary)', color: '#fff', border: 'none', fontWeight: 600 }}
+          >
+            Click to open Roll Call
+          </button>
         </div>
       )}
 
@@ -1034,6 +1196,18 @@ export function RollCallSection({ mode = 'today', onViewHistory }: {
                   onClick={() => setPage((p) => p + 1)}>Next &gt;</button>
               </div>
               <div className="flex gap-2">
+                {allowExport && modalPhase === 'form' && roster && rows.length > 0 && (
+                  <RollCallExportButton
+                    context={exportContext}
+                    students={exportStudents}
+                    slots={exportSlots}
+                    className="btn btn-ghost btn-sm cursor-pointer"
+                    style={{ border: '1.5px solid var(--surface-border)' }}
+                    title="Preview the attendance export"
+                  >
+                    <Download size={14} /> Export Excel
+                  </RollCallExportButton>
+                )}
                 <button className="btn btn-ghost btn-sm cursor-pointer" onClick={() => { if (!busy) setModalOpen(false); }}>Cancel</button>
                 <button onClick={() => { void doSubmit(false); }} disabled={busy || rows.length === 0}
                   className="btn btn-sm gap-2 text-white cursor-pointer disabled:opacity-50"
@@ -1104,14 +1278,18 @@ const semesterTileLabel = (n: number) => {
   const yearWord = ORDINALS[year - 1] ?? `#${year}`;
   return `Semester ${n} (${yearWord} year \u2013 ${half === 1 ? 'First' : 'Second'} semester)`;
 };
-const GENERATION_FALLBACK_MS = 45000;
+const GENERATION_FALLBACK_MS = 2000;
 // Multi-section scopes solve asynchronously and can legitimately run for
 // several minutes on degraded database days (remote pooler, stale pooled
 // connections being revalidated, dropped SSE streams). The old 15s grace
 // declared "took too long" at ~60s while the server was still solving
 // successfully, so give background solves a generous 10-minute budget.
 const GENERATION_GRACE_MS = 10 * 60 * 1000;
-const SCHEDULE_LOCK_POLL_MS = 4000;
+// A queued job is normally claimed within one worker poll (~1s). If it is
+// still QUEUED after this long, the background worker is almost certainly not
+// running, so the workspace must say so instead of spinning forever.
+const GENERATION_QUEUE_WARN_MS = 30_000;
+const SCHEDULE_LOCK_POLL_MS = 10000;
 const DRAG_BROADCAST_MS = 150;
 
 const MEMBER_COLORS = [
@@ -1214,6 +1392,55 @@ function statusColor(status: GenerationStatus): string {
     case 'FAILED': return '#dc2626';
     case 'PUBLISHED': return '#2872a1';
   }
+}
+
+/**
+ * PHASE_2G118 — honest stage label for an in-flight generation, derived from
+ * the persisted generation/job projection (never invented by the client).
+ * A PENDING draft with no queued job is NOT "Queued".
+ *
+ * The job state is checked before the coarse status because a retry of a
+ * FAILED generation and an in-place re-solve of a PUBLISHED timetable both
+ * keep their old status until the worker claims the new job, while the job
+ * projection is already QUEUED/CLAIMED.
+ */
+function generationStageLabel(
+  gen: { status?: string | null; jobState?: string | null; persistenceStatus?: string | null } | null | undefined,
+): { label: string; hint: string } | null {
+  if (!gen) return null;
+  switch (gen.jobState) {
+    case 'QUEUED':
+      return { label: 'Queued', hint: 'Waiting for the background worker to claim the job…' };
+    case 'CLAIMED':
+      return { label: 'Claimed', hint: 'The background worker has picked up the job…' };
+    case 'SOLVING':
+      return { label: 'Solving', hint: 'Running the timetable solver…' };
+    case 'PERSISTING':
+      return { label: 'Persisting', hint: 'Saving the generated timetable rows…' };
+    default:
+      break;
+  }
+  if (gen.status === 'GENERATING') {
+    const p = gen.persistenceStatus;
+    if (p === 'PERSISTING') return { label: 'Persisting', hint: 'Saving the generated timetable rows…' };
+    if (p === 'SOLVING') return { label: 'Solving', hint: 'Running the timetable solver…' };
+    if (p === 'CLAIMED') return { label: 'Claimed', hint: 'The background worker has picked up the job…' };
+    return { label: 'Generating', hint: 'Generating the timetable…' };
+  }
+  if (gen.status === 'PENDING') {
+    return { label: 'Draft', hint: 'Not queued yet — click Generate Timetable when you are ready.' };
+  }
+  return null;
+}
+
+function formatElapsedMs(ms: number | null): string | null {
+  if (ms === null || Number.isNaN(ms) || ms < 0) return null;
+  const totalSeconds = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes.toString().padStart(2, '0')}m`;
+  return minutes > 0 ? `${minutes}m ${seconds.toString().padStart(2, '0')}s` : `${seconds}s`;
 }
 
 interface TimetableEvent {
@@ -1347,6 +1574,7 @@ function ScheduleCard({
   onDragEnd,
   onClick,
   partPeriod,
+  pointerEvents,
 }: {
   schedule: ScheduleResponse;
   editable: boolean;
@@ -1354,6 +1582,9 @@ function ScheduleCard({
   onDragEnd?: () => void;
   onClick?: () => void;
   partPeriod?: number;
+  /** Decorative cards (the live remote-drag ghost) must be transparent to
+   * hit-testing so they cannot swallow the local user's dragover/drop events. */
+  pointerEvents?: 'auto' | 'none';
 }) {
   const cancelled = schedule.scheduleStatus === 'CANCELLED';
   const isSpecial = schedule.scheduleType !== 'COURSE';
@@ -1361,6 +1592,7 @@ function ScheduleCard({
   const metaKey = isLab ? 'LAB' : schedule.scheduleType;
   const meta = SCHEDULE_TYPE_META[metaKey] ?? SCHEDULE_TYPE_META.COURSE;
   const cardBg = cancelled ? 'var(--divider)' : meta.cardBg;
+  const staffNames = schedule.staffNames ?? (schedule.staffName ? [schedule.staffName] : []);
   return (
     <div
       draggable={editable && !isSpecial}
@@ -1369,7 +1601,7 @@ function ScheduleCard({
       onClick={onClick ? (e) => { e.stopPropagation(); onClick(); } : undefined}
       title={isSpecial
         ? meta.label
-        : `${schedule.courseCode} \u00b7 ${schedule.courseName}${schedule.staffNames.length > 0 ? ' \u00b7 ' + schedule.staffNames.join(', ') : schedule.staffName ? ' \u00b7 ' + schedule.staffName : ''}${schedule.roomNumber ? ' \u00b7 Room ' + schedule.roomNumber : ''}`}
+        : `${schedule.courseCode} \u00b7 ${schedule.courseName}${staffNames.length > 0 ? ' \u00b7 ' + staffNames.join(', ') : ''}${schedule.roomNumber ? ' \u00b7 ' + roomOnlyCaption(schedule) : ' \u00b7 Room not assigned'}`}
       className={editable && !isSpecial ? 'cursor-grab active:cursor-grabbing' : ''}
       style={{
         background: cardBg,
@@ -1388,7 +1620,7 @@ function ScheduleCard({
         opacity: cancelled ? 0.55 : 1,
         position: 'relative',
         overflow: 'hidden',
-        pointerEvents: 'auto',
+        pointerEvents: pointerEvents ?? 'auto',
         boxSizing: 'border-box',
       }}
     >
@@ -1426,16 +1658,16 @@ function ScheduleCard({
           {isLab ? 'Lab' : 'Lecture'}
         </span>
       )}
-      {!isSpecial && !cancelled && schedule.roomNumber && (
+      {!isSpecial && !cancelled && (
         <span
-          title={`Room ${schedule.roomNumber}${schedule.building ? ' \u00b7 ' + (schedule.building === 'NEW' ? 'New Building' : 'Main Building') : ''}`}
+          title={roomCaption(schedule).text + (schedule.building ? ' \u00b7 ' + (schedule.building === 'NEW' ? 'New Building' : 'Main Building') : '')}
           style={{
             display: 'inline-flex',
             alignItems: 'center',
             gap: 3,
             fontSize: 9.5,
             fontWeight: 700,
-            color: 'var(--text-light)',
+            color: schedule.roomNumber ? 'var(--text-light)' : 'var(--warning)',
             lineHeight: 1,
             maxWidth: '100%',
             overflow: 'hidden',
@@ -1444,7 +1676,7 @@ function ScheduleCard({
           }}
         >
           <DoorOpen size={10} style={{ flexShrink: 0 }} />
-          {schedule.roomNumber}
+          {schedule.roomNumber ? roomOnlyCaption(schedule) : 'Room not assigned'}
         </span>
       )}
       {editable && !isSpecial && (
@@ -1508,7 +1740,10 @@ function ElectiveCard({ items, onClick }: { items: ScheduleResponse[]; onClick?:
   const cancelled = items.every((s) => s.scheduleStatus === 'CANCELLED');
   const meta = SCHEDULE_TYPE_META[items[0]?.scheduleType] ?? SCHEDULE_TYPE_META.COURSE;
   const title = items
-    .map((s) => `${s.courseCode} \u00b7 ${s.courseName}${s.staffNames.length > 0 ? ' \u00b7 ' + s.staffNames.join(', ') : s.staffName ? ' \u00b7 ' + s.staffName : ''}`)
+    .map((s) => {
+      const staffNames = s.staffNames ?? (s.staffName ? [s.staffName] : []);
+      return `${s.courseCode} \u00b7 ${s.courseName}${staffNames.length > 0 ? ' \u00b7 ' + staffNames.join(', ') : ''}`;
+    })
     .join('\n');
   return (
     <div
@@ -1658,9 +1893,9 @@ function MiniTimetable({ schedules }: { schedules: ScheduleResponse[] }) {
               }
               const spanEnd = Math.min(6, s.endPeriodNo);
               const sectionLabel = (s.sections?.length ? s.sections : s.sectionName ? [s.sectionName] : []).join(' + ') || '';
-              const staff = s.staffNames.length > 0 ? s.staffNames.join(', ') : s.staffName || '';
+              const staff = (s.staffNames ?? []).length > 0 ? (s.staffNames ?? []).join(', ') : s.staffName || '';
               const meta = SCHEDULE_TYPE_META[s.scheduleType] ?? SCHEDULE_TYPE_META.COURSE;
-              const tooltip = `${s.courseCode} \u00b7 ${s.courseName}\n${meta.label}${sectionLabel ? ' \u00b7 Sec ' + sectionLabel : ''}${staff ? ' \u00b7 ' + staff : ''}\n${slotTextOf(s)}`;
+              const tooltip = `${s.courseCode} \u00b7 ${s.courseName}\n${meta.label}${sectionLabel ? ' \u00b7 Sec ' + sectionLabel : ''}${staff ? ' \u00b7 ' + staff : ''}\n${slotTextOf(s)}\n${roomCaption(s).text}`;
               return (
                 <div
                   key={p}
@@ -1803,6 +2038,9 @@ const sessionKeyOf = (s: ScheduleResponse): string => {
  */
 const groupSchedulesByCohort = (schedules: ScheduleResponse[]): { semesterNo: number; section: string; items: ScheduleResponse[] }[] => {
   const map = new Map<string, { semesterNo: number; section: string; items: ScheduleResponse[] }>();
+  // Schedules that already carry a real semester + section attribution. They
+  // belong to exactly that cohort and must never be broadcast as fillers.
+  const attributed = new Set<string>();
   for (const s of schedules) {
     const semesterNo = typeof s.semesterNo === 'number' ? s.semesterNo : Number(s.semesterNo ?? 0);
     const sections = Array.from(new Set(
@@ -1816,16 +2054,21 @@ const groupSchedulesByCohort = (schedules: ScheduleResponse[]): { semesterNo: nu
       if (!map.has(key)) map.set(key, group);
       group.items.push(s);
     }
+    if (semesterNo > 0 && sections.length > 0) attributed.add(s.scheduleId);
   }
-  // LMS / ASSIGNMENT fillers are stored section-less (schema requires null
-  // assignment/group), so they arrive with no cohort attribution. They belong
-  // in EVERY cohort table whose courses do not already occupy their slot -
-  // that is exactly the slot the solver verified as free for that section.
+  // Legacy LMS / ASSIGNMENT fillers were stored section-less (schema requires
+  // null assignment/group), so they arrive with no cohort attribution. Only
+  // those unattributed fillers belong in EVERY cohort table whose courses do
+  // not already occupy their slot - that is exactly the slot the solver
+  // verified as free for that section. Fillers that already carry their real
+  // semester/section are kept solely in their own cohort (otherwise they would
+  // be rendered twice there: duplicate React keys and inflated counts).
   // Fillers must never CREATE a cohort table, only join existing ones.
   // BREAK fillers are intentionally omitted: only LMS and Assignment show in
   // free cells.
   for (const s of schedules) {
     if (s.scheduleType === 'COURSE' || s.scheduleType === 'BREAK') continue;
+    if (attributed.has(s.scheduleId)) continue;
     for (const group of map.values()) {
       const occupied = group.items.some((c) =>
         c.scheduleType === 'COURSE' &&
@@ -1943,13 +2186,17 @@ function WeeklyTimetableGrid({
               const startRow = daySpanStarts.get(p);
               if (!startRow || startRow.length !== 1) continue;
               const row = startRow[0].s;
-              if (row.courseCode == null || row.startPeriodNo !== row.endPeriodNo) continue;
+              // Only real course sessions are re-joined. LMS / ASSIGNMENT fillers
+              // have an empty course code and no assignment/group id, so they
+              // would otherwise look like halves of the same session and swallow
+              // the filler scheduled in the adjacent period.
+              if (row.scheduleType !== 'COURSE' || !row.courseCode || row.startPeriodNo !== row.endPeriodNo) continue;
               let end = p;
               while (end < segHi) {
                 const next = daySpanStarts.get(end + 1);
                 if (!next || next.length !== 1) break;
                 const n = next[0].s;
-                if (n.courseCode == null || n.courseCode !== row.courseCode) break;
+                if (n.scheduleType !== 'COURSE' || !n.courseCode || n.courseCode !== row.courseCode) break;
                 if (n.startPeriodNo !== n.endPeriodNo) break;
                 if (sessionKeyOf(n) !== sessionKeyOf(row)) break;
                 end++;
@@ -2186,7 +2433,7 @@ function WeeklyTimetableGrid({
               boxSizing: 'border-box',
             }}
           >
-            <ScheduleCard schedule={s} editable={false} />
+            <ScheduleCard schedule={s} editable={false} pointerEvents="none" />
             <span
               className="badge badge-xs"
               style={{
@@ -2279,7 +2526,7 @@ function CourseInfoPanel({ schedules }: { schedules: ScheduleResponse[] }) {
     const byCode = new Map<string, { code: string; name: string; type: ScheduleResponse['scheduleType']; staff: Set<string> }>();
     for (const s of schedules) {
       if (s.scheduleType !== 'COURSE') continue; // info panel lists curriculum courses only
-      const staff = s.staffNames.length > 0 ? s.staffNames.join(', ') : s.staffName;
+      const staff = (s.staffNames ?? []).length > 0 ? (s.staffNames ?? []).join(', ') : s.staffName;
       const existing = byCode.get(s.courseCode);
       if (existing) {
         if (staff) existing.staff.add(staff);
@@ -2353,8 +2600,18 @@ function CourseInfoPanel({ schedules }: { schedules: ScheduleResponse[] }) {
   );
 }
 
-function GenerationStatusPill({ status }: { status: GenerationStatus }) {
-  const generating = status === 'GENERATING';
+function GenerationStatusPill({
+  status,
+  label,
+  busy,
+}: {
+  status: GenerationStatus;
+  /** Honest in-flight stage (Queued/Solving/…) overriding the coarse status. */
+  label?: string | null;
+  /** True while a generation request is in flight, even if status is stale. */
+  busy?: boolean;
+}) {
+  const generating = busy ?? status === 'GENERATING';
   return (
     <span
       className="inline-flex items-center gap-1.5"
@@ -2369,7 +2626,7 @@ function GenerationStatusPill({ status }: { status: GenerationStatus }) {
       }}
     >
       {generating && <Loader2 size={11} className="animate-spin" />}
-      {statusLabel(status)}
+      {label ?? statusLabel(status)}
     </span>
   );
 }
@@ -2385,7 +2642,17 @@ interface SharedTimetableWorkspaceProps {
    * panel are hidden and only that cohort's grid is shown.
    */
   initialSectionScope?: { semesterNo: number; section: string } | null;
-  staff: StaffRecord;
+  /**
+   * Preferred exam type when the workspace opens (e.g. the admin selected
+   * Midterm before creating the draft). Falls back to the first exam type.
+   */
+  initialExamTypeId?: string | null;
+  /**
+   * The viewer's staff profile, or null for administrators without one. The
+   * workspace works fully without it; unit-scoped conveniences are disabled
+   * and lock ownership is decided by the server-computed `lockedByMe`.
+   */
+  staff: StaffRecord | null;
 }
 
 // ============================================================================
@@ -2394,15 +2661,24 @@ interface SharedTimetableWorkspaceProps {
 
 export type RollCallTab = 'today' | 'schedules' | 'history';
 
-function readRollCallTab(): RollCallTab {
-  if (typeof window === 'undefined') return 'today';
+function readRollCallTab(scope: 'own' | 'all' = 'own'): RollCallTab {
+  // The admin rosters every course of every major, so the schedule list is
+  // their useful landing view — their personal "today" is usually empty.
+  const fallback: RollCallTab = scope === 'all' ? 'schedules' : 'today';
+  if (typeof window === 'undefined') return fallback;
   const t = new URLSearchParams(window.location.search).get('tab');
-  return t === 'schedules' || t === 'history' ? (t as RollCallTab) : 'today';
+  if (t === 'schedules' || t === 'history' || t === 'today') return t as RollCallTab;
+  return fallback;
 }
 
-export function RollCallWorkspace() {
+export function RollCallWorkspace({ scope = 'own', allowExport = false }: {
+  /** `all` = admin mode: every published schedule of every major. */
+  scope?: 'own' | 'all';
+  /** Show the Excel export action inside the attendance modal. */
+  allowExport?: boolean;
+} = {}) {
   // Tab survives browser refresh: mirrored into the URL query string.
-  const [tab, setTab] = useState<RollCallTab>(readRollCallTab);
+  const [tab, setTab] = useState<RollCallTab>(() => readRollCallTab(scope));
 
   const switchTab = (t: RollCallTab) => {
     setTab(t);
@@ -2440,24 +2716,70 @@ export function RollCallWorkspace() {
       </div>
 
       {tab === 'today' && (
-        <RollCallSection mode="today" onViewHistory={openHistory} />
+        <RollCallSection mode="today" scope={scope} allowExport={allowExport} onViewHistory={openHistory} />
       )}
       {tab === 'schedules' && (
-        <RollCallSection mode="schedules" onViewHistory={openHistory} />
+        <RollCallSection mode="schedules" scope={scope} allowExport={allowExport} onViewHistory={openHistory} />
       )}
       {tab === 'history' && (
         <RollCallHistorySection
           key={(seed?.sid ?? '') + '|' + (seed?.month ?? '')}
           seedScheduleId={seed?.sid}
           seedMonth={seed?.month}
+          scope={scope}
+          takeRollCallHref={scope === 'all' ? '/admin/roll-call' : '/lecturer/roll-call'}
         />
       )}
     </div>
   );
 }
 
-export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, initialSectionScope = null, staff }: SharedTimetableWorkspaceProps) {
+import {
+  buildPublishDialogDisplay,
+  canOpenPublishDialog,
+  confirmPublishDecision,
+  examTypeNameFromSemesterParity,
+  isPublishableStatus,
+  type PublicGenerationInfo,
+  type PublishDialogStep,
+} from '@/lib/publish-confirmation';
+
+const pubRoleFor = (isHod: boolean): 'hod' | 'admin' => (isHod ? 'hod' : 'admin');
+
+function toPublicInfo(gen: GenerationSessionResponse, examTypeLabel: string | null, termId: string): PublicGenerationInfo {
+  return {
+    generationId: gen.generationId,
+    // `generationToDto` already renders the full range (e.g. "2026-2027").
+    academicYear: gen.academicYear ? gen.academicYear : null,
+    termId,
+    termLabel: termId,
+    examTypeId: null,
+    examTypeName: examTypeLabel,
+    status: gen.status,
+  };
+}
+
+function toPublicInfoFromPersistedScope(gen: GenerationSessionResponse, termId: string): PublicGenerationInfo {
+  const inferredScope = (gen as unknown as { scope?: Record<string, string[]> | string | null }).scope;
+  let label: string | null = null;
+  if (inferredScope) {
+    const parsed = typeof inferredScope === 'string' ? (() => { try { return JSON.parse(inferredScope); } catch { return null; } })() : inferredScope;
+    label = examTypeNameFromSemesterParity(parsed ?? null);
+  }
+  return {
+    generationId: gen.generationId,
+    academicYear: gen.academicYear ? gen.academicYear : null,
+    termId,
+    termLabel: termId,
+    examTypeId: null,
+    examTypeName: label,
+    status: gen.status,
+  };
+}
+
+export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, initialSectionScope = null, initialExamTypeId = null, staff }: SharedTimetableWorkspaceProps) {
   const router = useRouter();
+  const { user: session } = useSession();
   const lastEditStartRef = useRef<string | null>(null);
   const sectionScope = initialSectionScope;
   const [generation, setGeneration] = useState<GenerationSessionResponse | null>(null);
@@ -2479,6 +2801,24 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   const [viewSection, setViewSection] = useState<string>('all');
   const [scopeLoading, setScopeLoading] = useState(false);
   const [lock, setLock] = useState<TimetableLockResponse | null>(null);
+  // Lock polling runs every few seconds and each heartbeat returns a fresh
+  // object with a new expiry. Only replace state when something the UI renders
+  // changes, so an idle heartbeat does not re-render every cohort grid.
+  const applyLock = useCallback((next: TimetableLockResponse | null) => {
+    setLock((prev) => {
+      if (prev === next) return prev;
+      if (!prev || !next) return next;
+      if (
+        prev.locked === next.locked &&
+        prev.staffId === next.staffId &&
+        prev.staffName === next.staffName &&
+        prev.lockedByMe === next.lockedByMe
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
   const [remoteDrag, setRemoteDrag] = useState<RemoteDragState | null>(null);
   const [dragTarget, setDragTarget] = useState<{ day: number; period: number; span?: number } | null>(null);
   // How a dragged multi-period session is placed:
@@ -2491,6 +2831,8 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   const [dragMode, setDragMode] = useState<'consecutive' | 'single'>('consecutive');
   const dragSpanRef = useRef(1);
   const [pendingSwap, setPendingSwap] = useState<PendingSwapState | null>(null);
+  // Reason for a force override (required server-side when force=true).
+  const [forceReason, setForceReason] = useState('');
   const [selectedMeeting, setSelectedMeeting] = useState<ScheduleResponse | null>(null);
   const [lecturerDetail, setLecturerDetail] = useState<string | null>(null);
   const [electivePick, setElectivePick] = useState<ScheduleResponse[] | null>(null);
@@ -2498,33 +2840,115 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   const [undoStack, setUndoStack] = useState<EditOp[]>([]);
   const [redoStack, setRedoStack] = useState<EditOp[]>([]);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  const [pubDialog, setPubDialog] = useState<{
+    baselinePublished: PublicGenerationInfo | null;
+    refreshedPublished: PublicGenerationInfo | null;
+    next: PublicGenerationInfo;
+    actorRole: 'hod' | 'admin';
+    step: PublishDialogStep;
+    errorMessage: string | null;
+  } | null>(null);
+  const [pubVerifying, setPubVerifying] = useState(false);
+  const lastPublishedToastAtRef = useRef<number>(0);
+  const showPublishedToastOnce = useCallback(() => {
+    const now = Date.now();
+    if (now - lastPublishedToastAtRef.current < 5000) return;
+    lastPublishedToastAtRef.current = now;
+    toast.success('Timetable published', { id: `timetable-published:${generationId}` });
+  }, [generationId]);
+  const [cmrValidation, setCmrValidation] = useState<CmrValidationResult | null>(null);
+  const [validationRunning, setValidationRunning] = useState(false);
+  // A dedicated flag for "the user pressed Generate and we have not handed the
+  // job to the poller yet". It must not be tied to the broad `saving` flag:
+  // drag/publish/group saves would otherwise flash the timetable skeleton.
+  const [generationStarting, setGenerationStarting] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [nowTick, setNowTick] = useState(0);
   const [history, setHistory] = useState<TimetableEvent[]>([]);
-  const [workspaceTab, setWorkspaceTab] = useState<'grid' | 'history'>('grid');
+  const [workspaceTab, setWorkspaceTab] = useState<'grid' | 'labs' | 'history'>('grid');
   const [showCmr, setShowCmr] = useState(false);
   const [showGroups, setShowGroups] = useState(false);
+  const [showExcelImport, setShowExcelImport] = useState(false);
+  const [cmrRefreshKey, setCmrRefreshKey] = useState(0);
   const [showInvite, setShowInvite] = useState(false);
   const [inviteStaffList, setInviteStaffList] = useState<StaffRecord[] | null>(null);
   const [inviteBusy, setInviteBusy] = useState<string | null>(null);
   const [groups, setGroups] = useState<TeachingGroupResponse[] | null>(null);
   const [assignments, setAssignments] = useState<TeachingAssignmentResponse[] | null>(null);
   const [unitCourses, setUnitCourses] = useState<CourseRecord[] | null>(null);
+  const [academicUnits, setAcademicUnits] = useState<OrganizationalUnitRecord[]>([]);
+  const [createGroupUnitFilter, setCreateGroupUnitFilter] = useState('all');
+  const [createGroupSemFilter, setCreateGroupSemFilter] = useState('all');
   const [groupCourseId, setGroupCourseId] = useState('');
   const [groupAssignments, setGroupAssignments] = useState<Set<string>>(new Set());
   const [groupsSaving, setGroupsSaving] = useState(false);
-  const [groupsTab, setGroupsTab] = useState<'myUnit' | 'allUnits'>('myUnit');
+  const [groupsTab, setGroupsTab] = useState<'myUnit' | 'allUnits'>(staff ? 'myUnit' : 'allUnits');
   const [groupsUnitFilter, setGroupsUnitFilter] = useState('all');
   const [groupsSemFilter, setGroupsSemFilter] = useState('all');
   const [addToGroupId, setAddToGroupId] = useState('');
   const [addGroupAssignments, setAddGroupAssignments] = useState<Set<string>>(new Set());
   const [addGroupsSaving, setAddGroupsSaving] = useState(false);
+  const [editingGroupId, setEditingGroupId] = useState('');
+  const [editGroupAssignments, setEditGroupAssignments] = useState<Set<string>>(new Set());
+  const [editGroupSaving, setEditGroupSaving] = useState(false);
   const [, setGenerationTimer] = useState<ReturnType<typeof setTimeout> | null>(null);
 
+  const myStaffId = staff?.staffId ?? null;
+  // Server drag presence is keyed by the *user* id (`identity.userId`), which is
+  // not the staff-profile id. Keep both plus a per-gesture token so a client
+  // never renders its own drag as a remote editor's ghost.
+  const myUserId = staff?.userId ?? null;
+  const dragIdRef = useRef<string | null>(null);
   const isHod = manage?.isHod === true;
   const canManage = manage?.canManage === true;
-  const lockOwned = lock?.locked === true && lock.staffId === staff.staffId;
-  const canEdit = canManage && status !== 'PUBLISHED' && lockOwned;
+  // A system administrator has no staff profile (and therefore no unit) and is
+  // not bound to one term: the admin sees every unit's and every term's data.
+  const isAdminViewer = session?.role === 'admin';
+  const hasUnitScope = Boolean(staff?.unitId);
+  const lockOwned =
+    lock?.locked === true &&
+    (lock.lockedByMe === true || (myStaffId !== null && lock.staffId === myStaffId));
+  // Published timetables are editable in place (changes are live for every
+  // viewer) and can be re-solved in place; the existing lock system serializes
+  // concurrent edits the same as drafts.
+  const canEdit = canManage && lockOwned;
+  // The job projection is the source of truth for an active generation. Check
+  // it before the coarse status: a retry of a FAILED generation and an
+  // in-place re-solve of a PUBLISHED timetable keep their old status until the
+  // worker claims the new job, while `jobState` is already QUEUED/CLAIMED.
+  const jobInFlight =
+    generation?.jobState === 'QUEUED' ||
+    generation?.jobState === 'CLAIMED' ||
+    generation?.jobState === 'SOLVING' ||
+    generation?.jobState === 'PERSISTING';
+  // Skeleton window: from the Generate click through CMR validation, enqueue,
+  // queue wait, solve and persistence. COMPLETED is terminal; PENDING/FAILED/
+  // PUBLISHED with an active job are not.
+  const generationInFlight =
+    generationStarting ||
+    validationRunning ||
+    status === 'GENERATING' ||
+    (jobInFlight && status !== 'COMPLETED');
+  // Generation does not depend on the editing lock — it only enqueues the
+  // dispatcher job, and /generate already 409s while another user holds the
+  // lock. Admins intentionally generate without handing the draft to anyone.
+  // Never allow a second enqueue while the first job is queued or solving.
+  const canGenerate =
+    canManage && !generationInFlight && snapshotStatus === 'SNAPSHOT_READY';
+  // One projection for every stage label in the UI (pill, banner, button).
+  // The local status wins over the cached generation document only while it is
+  // GENERATING: right after the enqueue the document is still the old draft,
+  // and the stage must not fall back to "Draft" in that window.
+  const stageProjection = generationStageLabel({
+    status: status === 'GENERATING' ? 'GENERATING' : (generation?.status ?? status),
+    jobState: generation?.jobState ?? null,
+    persistenceStatus: generation?.persistenceStatus ?? null,
+  });
+  // "Draft" means the backend has no job for this generation yet, so it must
+  // never be shown while a request is in flight.
+  const backendStageLabel =
+    stageProjection && stageProjection.label !== 'Draft' ? stageProjection.label : null;
   const activeLobby = lobby && (lobby.status === 'OPEN' || lobby.status === 'GENERATING') ? lobby : null;
 
   // Latest-callback refs keep loadAll/subscriptions stable across renders.
@@ -2584,14 +3008,29 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   const scheduleGenerationFallback = useCallback(() => {
     clearGenerationTimer();
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let prevStatus: string | null = null;
     async function tick() {
       try {
         const gen = await getGeneration(generationId);
         setGeneration(gen);
+        setNowTick(Date.now());
+        const was = prevStatus;
+        prevStatus = gen.status;
         setStatus(gen.status);
-        if (gen.status === 'GENERATING') {
-          const started = gen.startedAt ? new Date(gen.startedAt).getTime() : Date.now();
-          if (Date.now() - started > GENERATION_FALLBACK_MS + GENERATION_GRACE_MS) {
+        // The background worker flips PENDING → GENERATING → COMPLETED (or
+        // FAILED). Poll fast while either is in flight (PHASE_2G118) — the
+        // job usually completes in seconds. The job projection also keeps the
+        // poll alive while a retry of a FAILED generation or an in-place
+        // re-solve of a PUBLISHED timetable still carries the old status.
+        const activeJob =
+          gen.jobState === 'QUEUED' ||
+          gen.jobState === 'CLAIMED' ||
+          gen.jobState === 'SOLVING' ||
+          gen.jobState === 'PERSISTING';
+        if (gen.status === 'PENDING' || gen.status === 'GENERATING' || activeJob) {
+          const startedIso = gen.attemptStartedAt ?? gen.startedAt;
+          const started = startedIso ? new Date(startedIso).getTime() : null;
+          if (gen.status === 'GENERATING' && started !== null && Date.now() - started > GENERATION_FALLBACK_MS + GENERATION_GRACE_MS) {
             setStatus('FAILED');
             setSaveError('Generation took too long — the server may be unreachable. Refresh and try again.');
           } else {
@@ -2600,8 +3039,11 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           }
         } else {
           // Generation finished but the realtime stream may have missed the
-          // completion event (e.g. SSE connected mid-generation). Pull the
-          // schedules so the grid appears without a hard refresh.
+          // completion event. Pull the schedules so the grid appears without
+          // a hard refresh, and celebrate exactly once.
+          if (gen.status === 'COMPLETED' && (was === 'PENDING' || was === 'GENERATING' || was === 'FAILED')) {
+            toast.success('Timetable generated');
+          }
           clearGenerationTimer();
           refreshSchedules().catch(() => {});
         }
@@ -2610,7 +3052,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         setGenerationTimer(timer);
       }
     }
-    timer = setTimeout(tick, GENERATION_FALLBACK_MS);
+    timer = setTimeout(tick, 250);
     setGenerationTimer(timer);
   }, [generationId, clearGenerationTimer, refreshSchedules]);
 
@@ -2644,21 +3086,54 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       const [et, lobbies] = await Promise.all([getExamTypes(), getGenerationLobbies()]);
       setGeneration(gen);
       setStatus(gen.status);
-      if (gen.status === 'GENERATING') {
-        // Entering a workspace mid-generation: the SSE start event may already
-        // be gone, so seed the polling fallback now. It also pulls the final
-        // schedules the moment generation finishes, no refresh required.
+      const activeJob =
+        gen.jobState === 'QUEUED' ||
+        gen.jobState === 'CLAIMED' ||
+        gen.jobState === 'SOLVING' ||
+        gen.jobState === 'PERSISTING';
+      if (gen.status === 'GENERATING' || gen.status === 'PENDING' || activeJob) {
+        // Entering a workspace while a generation is active (or queued behind
+        // the background worker): seed the fast poll now; it also pulls the
+        // final schedules the moment generation finishes — no refresh needed.
+        // `activeJob` covers a FAILED retry and an in-place PUBLISHED re-solve,
+        // which keep their old status until the worker claims the job.
         scheduleGenerationFallback();
       }
       setExamTypes(et);
-      // Kick off (non-blocking) snapshot preparation/reuse for this generationId
-      // so the workspace renders immediately and Generate stays gated until READY.
+      // Kick off snapshot preparation/reuse for this generationId so the
+      // workspace renders immediately and Generate/Regenerate stays gated until
+      // READY. PUBLISHED generations prepare too: an in-place re-solve of the
+      // published timetable replaces its rows atomically at completion.
       loadSnapshot();
-      const initialExamTypeId = et[0]?.examTypeId ?? '';
-      setSelectedExamType(initialExamTypeId);
+      // The generation's own exam term is authoritative so a Midterm draft
+      // never opens with Final semesters (or vice versa). Fall back to the
+      // caller's preselected exam type only for base terms with no examTypeId.
+      const resolvedInitialExamTypeId =
+        (gen.examTypeId && et.some((t) => t.examTypeId === gen.examTypeId)
+          ? gen.examTypeId
+          : initialExamTypeId && et.some((t) => t.examTypeId === initialExamTypeId)
+            ? initialExamTypeId
+            : et[0]?.examTypeId) ?? '';
+      setSelectedExamType(resolvedInitialExamTypeId);
+      const resolvedExamTypeName = (
+        et.find((t) => t.examTypeId === resolvedInitialExamTypeId)?.examTypeName ??
+        resolvedInitialExamTypeId
+      ).toLowerCase();
+      const expectedParity: number | null = resolvedExamTypeName.includes('mid')
+        ? 1
+        : resolvedExamTypeName.includes('final')
+          ? 0
+          : null;
       const [mg, sc, sch] = await Promise.all([
         getGenerationManage(gen.termId),
-        getGenerationScope(gen.termId, initialExamTypeId),
+        // Use the generation's frozen scope only when it matches the term's
+        // exam-type parity (odd for Midterm / First Term, even for Final / Second Term).
+        getGenerationScopeForGeneration(gen.generationId).then((frozen) => {
+          const validFrozen =
+            frozen.length > 0 &&
+            (expectedParity === null || frozen.every((s) => s.semesterNo % 2 === expectedParity));
+          return validFrozen ? frozen : getGenerationScope(gen.termId, resolvedInitialExamTypeId);
+        }),
         getGenerationSchedules(generationId),
       ]);
       const lob = lobbies.find((l) => l.generationId === generationId) ?? null;
@@ -2666,10 +3141,18 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       setScope(sc);
       setSchedules(sch);
       setLobby(lob);
-      setSelectedSemesters((prev) => (prev.size > 0 ? prev : sc.length > 0 ? new Set([sc[0].semesterId]) : prev));
+      const validSemIds = new Set(sc.map((s) => s.semesterId));
+      setSelectedSemesters((prev) => {
+        const kept = new Set([...prev].filter((id) => validSemIds.has(id)));
+        return kept.size > 0 ? kept : sc.length > 0 ? new Set([sc[0].semesterId]) : kept;
+      });
       setSelectedSections((prev) => {
-        if (Object.keys(prev).length > 0) return prev;
-        if (sc.length === 0) return prev;
+        const kept: Record<string, Set<string>> = {};
+        for (const [semId, secs] of Object.entries(prev)) {
+          if (validSemIds.has(semId) && secs.size > 0) kept[semId] = secs;
+        }
+        if (Object.keys(kept).length > 0) return kept;
+        if (sc.length === 0) return {};
         return { [sc[0].semesterId]: new Set(sc[0].sections.map((s) => s.sectionId)) };
       });
     } catch (e) {
@@ -2677,7 +3160,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     } finally {
       setLoading(false);
     }
-  }, [generationId, loadSnapshot, scheduleGenerationFallback]);
+  }, [generationId, loadSnapshot, scheduleGenerationFallback, initialExamTypeId]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial workspace load
@@ -2745,8 +3228,12 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       case TIMETABLE_REALTIME_EVENTS.GENERATION_COMPLETED:
         setStatus('COMPLETED');
         setSaving(false);
+        setGenerationStarting(false);
         setSaveError(null);
         clearGenerationTimer();
+        // Refresh the generation projection too: its jobState/persistenceStatus
+        // must not stay at CLAIMED while the grid already shows the result.
+        getGeneration(generationId).then(setGeneration).catch(() => {});
         refreshSchedules().catch(() => {});
         break;
       case TIMETABLE_REALTIME_EVENTS.GENERATION_FAILED:
@@ -2758,9 +3245,14 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         break;
       case TIMETABLE_REALTIME_EVENTS.TIMETABLE_PUBLISHED:
         setStatus('PUBLISHED');
+        setSaving(false);
+        setGenerationStarting(false);
         clearGenerationTimer();
+        // A published in-place re-solve also ends here; refresh the projection
+        // so a stale active jobState cannot keep the skeleton on screen.
+        getGeneration(generationId).then(setGeneration).catch(() => {});
         refreshSchedules().catch(() => {});
-        toast.success('Timetable published');
+        showPublishedToastOnce();
         break;
       case TIMETABLE_REALTIME_EVENTS.TIMETABLE_DELETED:
         clearGenerationTimer();
@@ -2772,7 +3264,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         refreshSchedules().catch(() => {});
         break;
       case TIMETABLE_REALTIME_EVENTS.SCHEDULE_LOCKED:
-        setLock({
+        applyLock({
           generationId,
           locked: true,
           staffId: event.staffId ?? null,
@@ -2782,11 +3274,14 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         break;
       case TIMETABLE_REALTIME_EVENTS.SCHEDULE_UNLOCKED:
         setLock((prev) =>
-          prev ? { ...prev, locked: false, staffId: null, staffName: null, expiresAt: null } : prev
+          prev && prev.locked
+            ? { ...prev, locked: false, staffId: null, staffName: null, expiresAt: null, lockedByMe: false }
+            : prev
         );
         break;
       case TIMETABLE_REALTIME_EVENTS.DRAG_STARTED:
-        if (event.staffId && event.staffId !== staff.staffId) {
+        if (event.dragId && event.dragId === dragIdRef.current) break;
+        if (event.staffId && event.staffId !== myStaffId && event.staffId !== myUserId) {
           setRemoteDrag({
             scheduleId: event.scheduleId ?? '',
             staffName: event.staffName ?? 'Another editor',
@@ -2797,7 +3292,8 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         }
         break;
       case TIMETABLE_REALTIME_EVENTS.DRAG_MOVED:
-        if (event.staffId && event.staffId !== staff.staffId) {
+        if (event.dragId && event.dragId === dragIdRef.current) break;
+        if (event.staffId && event.staffId !== myStaffId && event.staffId !== myUserId) {
           setRemoteDrag((prev) =>
             prev
               ? { ...prev, staffName: event.staffName ?? prev.staffName, day: event.day ?? null, period: event.period ?? null }
@@ -2806,7 +3302,8 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         }
         break;
       case TIMETABLE_REALTIME_EVENTS.DRAG_ENDED:
-        if (event.staffId !== staff.staffId) setRemoteDrag(null);
+        if (event.dragId && event.dragId === dragIdRef.current) break;
+        if (event.staffId !== myStaffId && event.staffId !== myUserId) setRemoteDrag(null);
         break;
       case TIMETABLE_REALTIME_EVENTS.EDIT_STARTED: {
         // The lobby creator opened the dedicated edit workspace: every joined
@@ -2826,7 +3323,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       case TIMETABLE_REALTIME_EVENTS.TEACHING_GROUP_UPDATED:
       case TIMETABLE_REALTIME_EVENTS.TEACHING_GROUP_DELETED:
         if (showGroups) {
-          getTeachingGroups(generation?.termId)
+          getTeachingGroups(isAdminViewer ? undefined : generation?.termId)
             .then(setGroups)
             .catch(() => {});
         }
@@ -2848,20 +3345,27 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     refreshSchedules().catch(() => {});
   });
 
+  // Drive the EDIT lock only during the editing phases (COMPLETED drafts and
+  // the published timetable, which is editable in place).
+  // PHASE_2G118: the lock is NEVER auto-acquired. Opening the workspace or
+  // polling must not seize it — the user takes it explicitly with the
+  // "Take Lock" button; "Release Lock" gives it up for good. Heartbeats fire
+  // only while we are the owner, keeping the lease alive.
   useEffect(() => {
-    if (!canManage || status === 'PUBLISHED') return;
+    if (!canManage || (status !== 'COMPLETED' && status !== 'PUBLISHED')) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- a stale lock from a previous phase must be dropped immediately
+      setLock(null);
+      return;
+    }
     let cancelled = false;
     const tick = async () => {
       try {
         const current = await getTimetableLock(generationId);
         if (cancelled) return;
-        setLock(current);
-        if (current.locked && current.staffId === staff.staffId) {
+        applyLock(current);
+        if (current.locked && current.lockedByMe === true) {
           const res = await heartbeatTimetableLock(generationId);
-          if (!cancelled) setLock(res);
-        } else if (!current.locked) {
-          const res = await acquireTimetableLock(generationId);
-          if (!cancelled) setLock(res);
+          if (!cancelled) applyLock(res);
         }
       } catch {
         // transient — the next poll retries
@@ -2873,7 +3377,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       cancelled = true;
       clearInterval(interval);
     };
-  }, [generationId, canManage, status, staff.staffId]);
+  }, [generationId, canManage, status, myStaffId, applyLock]);
 
   const lockOwnedRef = useRef(false);
   useEffect(() => {
@@ -2889,16 +3393,29 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   }, [generationId]);
 
   const [releasingLock, setReleasingLock] = useState(false);
+  const [takingLock, setTakingLock] = useState(false);
   const releaseLock = async () => {
     if (releasingLock) return;
     setReleasingLock(true);
     try {
       await releaseTimetableLock(generationId);
-      setLock((prev) => (prev ? { ...prev, locked: false, staffId: null, staffName: null, expiresAt: null } : prev));
+      setLock((prev) => (prev ? { ...prev, locked: false, staffId: null, staffName: null, expiresAt: null, lockedByMe: false } : prev));
     } catch {
       // the next lock poll will reconcile the real lock state
     } finally {
       setReleasingLock(false);
+    }
+  };
+  const takeLock = async () => {
+    if (takingLock) return;
+    setTakingLock(true);
+    try {
+      const res = await acquireTimetableLock(generationId);
+      applyLock(res);
+    } catch {
+      // the next lock poll will reconcile the real lock state
+    } finally {
+      setTakingLock(false);
     }
   };
 
@@ -2918,7 +3435,14 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       dragMoveTimerRef.current = null;
       const cur = lastDragRef.current;
       if (cur) {
-        publishDragStatus(generationId, { action: 'move', scheduleId: null, day: cur.day, period: cur.period }).catch(() => {});
+        publishDragStatus(generationId, {
+          action: 'move',
+          scheduleId: null,
+          day: cur.day,
+          period: cur.period,
+          span: dragSpanRef.current,
+          dragId: dragIdRef.current,
+        }).catch(() => {});
       }
     }, DRAG_BROADCAST_MS);
   }, [generationId]);
@@ -2940,8 +3464,8 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       s.scheduleId !== dragged.scheduleId;
     const sameTable = (s: ScheduleResponse) =>
       (dragged.semesterNo === null || s.semesterNo === null || s.semesterNo === dragged.semesterNo) &&
-      (dragged.sections.length === 0 || s.sections.length === 0 ||
-        s.sections.some((sn) => dragged.sections.includes(sn)));
+      ((dragged.sections ?? []).length === 0 || (s.sections ?? []).length === 0 ||
+        (s.sections ?? []).some((sn) => (dragged.sections ?? []).includes(sn)));
     const special = source.find((s) => base(s) && !s.courseCode);
     if (special) return special;
     return source.find((s) => base(s) && sameTable(s) && !!s.courseCode) ?? null;
@@ -2956,10 +3480,20 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     const clampedStart = Math.max(1, s.startPeriodNo);
     const clampedEnd = Math.min(MAX_PERIOD, s.endPeriodNo);
     dragSpanRef.current = clampedEnd - clampedStart + 1;
+    dragIdRef.current =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `drag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     e.dataTransfer.setData('text/plain', `${s.scheduleId}|${rel}`);
     e.dataTransfer.effectAllowed = 'move';
-    setRemoteDrag({ scheduleId: s.scheduleId, staffName: staff.staffName, day: s.dayOfWeek, period: anchorPeriod });
-    publishDragStatus(generationId, { action: 'start', scheduleId: s.scheduleId, day: s.dayOfWeek, period: anchorPeriod }).catch(() => {});
+    publishDragStatus(generationId, {
+      action: 'start',
+      scheduleId: s.scheduleId,
+      day: s.dayOfWeek,
+      period: anchorPeriod,
+      span: dragSpanRef.current,
+      dragId: dragIdRef.current,
+    }).catch(() => {});
   };
 
   const handleDragOver = (e: DragEvt<HTMLDivElement>, day: number, period: number) => {
@@ -2990,6 +3524,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         const singleCell = dragged.startPeriodNo === dragged.endPeriodNo;
         const specialOccupant = !occupant.courseCode;
         setSaveError(null);
+        setForceReason('');
         setPendingSwap({
           scheduleId,
           withScheduleId: occupant.scheduleId,
@@ -3008,7 +3543,14 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       const fromDay = dragged.dayOfWeek;
       const fromPeriod = dragged.startPeriodNo;
       try {
-        const res = await swapSchedules(generationId, { scheduleId, targetDay: day, targetPeriod: period, force: false });
+        const res = await swapSchedules(generationId, {
+          scheduleId,
+          targetDay: day,
+          targetPeriod: period,
+          force: false,
+          sourceDay: dragged.dayOfWeek,
+          sourcePeriod: dragged.startPeriodNo,
+        });
         // The backend's plain-move path returns swapped:false but still carries
         // the moved schedule in res.schedules — treat that as success too.
         if (res.swapped || (res.schedules?.length ?? 0) > 0) {
@@ -3037,8 +3579,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     const [scheduleId, relPart] = raw.split('|');
     const rel = Number(relPart || '0') || 0;
     setDragTarget(null);
-    publishDragStatus(generationId, { action: 'end', scheduleId, day: null, period: null }).catch(() => {});
-    setRemoteDrag(null);
+    publishDragStatus(generationId, { action: 'end', scheduleId, day: null, period: null, dragId: dragIdRef.current }).catch(() => {});
     if (!scheduleId) return;
     const dragged = (schedules ?? []).find((s) => s.scheduleId === scheduleId);
     if (!dragged) return;
@@ -3059,6 +3600,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         // Single-cell exchange: exactly the grabbed period swaps with the drop
         // cell. For multi-period sources this drops the P1-P2 style rule — the
         // grabbed half (start + rel) swaps alone, the rest re-anchors beside it.
+        setForceReason('');
         setPendingSwap({
           scheduleId,
           withScheduleId: occupant.scheduleId,
@@ -3073,6 +3615,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       } else {
         // Whole-block exchange between two multi-period courses, pinned to the
         // exact partner shown in the modal.
+        setForceReason('');
         setPendingSwap({
           scheduleId,
           withScheduleId: occupant.scheduleId,
@@ -3127,8 +3670,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
 
   const handleDragEnd = () => {
     setDragTarget(null);
-    setRemoteDrag(null);
-    publishDragStatus(generationId, { action: 'end', scheduleId: null, day: null, period: null }).catch(() => {});
+    publishDragStatus(generationId, { action: 'end', scheduleId: null, day: null, period: null, dragId: dragIdRef.current }).catch(() => {});
   };
 
   const handleSwapConfirm = async (force: boolean) => {
@@ -3153,6 +3695,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
             targetPeriod: pendingSwap.targetPeriod,
             targetScheduleId: pendingSwap.targetScheduleId,
             force,
+            forceReason: force ? forceReason.trim() : undefined,
           })
         : await swapSchedules(generationId, {
             scheduleId: pendingSwap.scheduleId,
@@ -3160,6 +3703,9 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
             targetPeriod: pendingSwap.targetPeriod,
             targetScheduleId: pendingSwap.withScheduleId,
             force,
+            forceReason: force ? forceReason.trim() : undefined,
+            sourceDay: opSourceDay,
+            sourcePeriod: opSourcePeriod,
           });
       if (res.swapped || (res.schedules?.length ?? 0) > 0) {
         if (pendingSwap.cell) {
@@ -3258,6 +3804,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           targetPeriod: op.fromPeriod ?? 1,
           targetScheduleId: op.withScheduleId,
           force: true,
+          forceReason: 'undo',
         });
         if ((res.schedules?.length ?? 0) > 0) setSchedules((prev) => mergeScheduleUpdates(prev, res.schedules));
       } else if (op.kind === 'cellSwap') {
@@ -3272,6 +3819,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           targetPeriod: op.fromPeriod ?? 1,
           targetScheduleId: op.withScheduleId,
           force: true,
+          forceReason: 'undo',
         });
         if (res.swapped || (res.schedules?.length ?? 0) > 0) {
           await refreshSchedules();
@@ -3334,6 +3882,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           targetPeriod: op.toPeriod ?? 1,
           targetScheduleId: op.withScheduleId,
           force: true,
+          forceReason: 'redo',
         });
         if ((res.schedules?.length ?? 0) > 0) setSchedules((prev) => mergeScheduleUpdates(prev, res.schedules));
       } else if (op.kind === 'cellSwap') {
@@ -3345,6 +3894,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           targetPeriod: op.toPeriod ?? 1,
           targetScheduleId: op.withScheduleId,
           force: true,
+          forceReason: 'redo',
         });
         if (res.swapped || (res.schedules?.length ?? 0) > 0) {
           await refreshSchedules();
@@ -3419,17 +3969,55 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     setSelectedSemesters(new Set());
     setSelectedSections({});
     setViewSemester('all');
+    setViewSection('all');
     if (examTypeId && generation) {
       setScopeLoading(true);
       getGenerationScope(generation.termId, examTypeId)
-        .then(setScope)
+        .then((nextScope) => {
+          setScope(nextScope);
+          if (nextScope.length > 0) {
+            setSelectedSemesters(new Set([nextScope[0].semesterId]));
+            setSelectedSections({
+              [nextScope[0].semesterId]: new Set(nextScope[0].sections.map((s) => s.sectionId)),
+            });
+          }
+        })
         .catch(() => setScope([]))
         .finally(() => setScopeLoading(false));
     }
   };
 
+  /** Enqueue the generation job for an already validated scope. */
+  const startGeneration = async (
+    semesters: { semesterId: string; sectionIds: string[] }[],
+    acknowledgeWarnings: boolean,
+  ) => {
+    setGenerationStarting(true);
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await generateTimetable(generationId, {
+        examTypeId: selectedExamType,
+        semesters,
+        ...(acknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
+      });
+      setStatus('GENERATING');
+      getGeneration(generationId).then(setGeneration).catch(() => {});
+      scheduleGenerationFallback();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not start generation';
+      setSaveError(message);
+      toast.error(message);
+    } finally {
+      setSaving(false);
+      // The enqueue is acknowledged; from here the polled generation/job
+      // projection owns the in-flight state (Queued → Solving → …).
+      setGenerationStarting(false);
+    }
+  };
+
   const handleGenerate = async () => {
-    if (!canEdit || saving) return;
+    if (!canGenerate || saving || validationRunning) return;
     if (!selectedExamType) {
       toast.error('Select an exam type first');
       return;
@@ -3446,45 +4034,127 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       toast.error('Select at least one section');
       return;
     }
-    setSaving(true);
+
+    // The backend is the authoritative validator. The solver is never started
+    // before validation finishes, and duplicate clicks are blocked while the
+    // validation request is in flight.
+    const semesters = Array.from(selectedSemesters).map((sid) => ({
+      semesterId: sid,
+      sectionIds: Array.from(selectedSections[sid] ?? []),
+    }));
+
+    setValidationRunning(true);
+    setGenerationStarting(true);
     setSaveError(null);
     try {
-      await generateTimetable(generationId, {
+      const result = await validateTimetableCmr(generationId, {
         examTypeId: selectedExamType,
-        semesters: Array.from(selectedSemesters).map((sid) => ({
-          semesterId: sid,
-          sectionIds: Array.from(selectedSections[sid] ?? []),
-        })),
+        semesters,
       });
-      setStatus('GENERATING');
-      scheduleGenerationFallback();
+      if (result.status === 'VALID') {
+        await startGeneration(semesters, false);
+        return;
+      }
+      // INVALID blocks generation (no continue button). WARNING requires an
+      // explicit confirmation in the modal before generation starts. Nothing
+      // is being generated while the user reads the dialog, so stop the
+      // skeleton before showing it.
+      setGenerationStarting(false);
+      setCmrValidation(result);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Could not start generation');
-      toast.error(err instanceof Error ? err.message : 'Could not start generation');
+      const message = err instanceof Error ? err.message : 'Could not validate the selected scope';
+      setSaveError(message);
+      toast.error(message);
     } finally {
-      setSaving(false);
+      setValidationRunning(false);
+      setGenerationStarting(false);
     }
   };
 
-  const handlePublish = () => {
-    setConfirmDialog({
-      title: 'Publish this timetable?',
-      message: 'Publishing makes this the official schedule students and staff see. Schedules can no longer be edited after publishing.',
-      confirmLabel: 'Publish',
-      action: async () => {
-        setSaving(true);
-        try {
-          await publishGeneration(generationId);
-          setStatus('PUBLISHED');
-          toast.success('Timetable published');
-        } catch (err) {
-          toast.error(err instanceof Error ? err.message : 'Could not publish timetable');
-        } finally {
-          setSaving(false);
-        }
-      },
-    });
+  /** Continue after the user explicitly confirmed the CMR warnings. */
+  const handleContinueAfterWarnings = async () => {
+    const result = cmrValidation;
+    if (!result || result.status !== 'WARNING') return;
+    const semesters = Array.from(selectedSemesters).map((sid) => ({
+      semesterId: sid,
+      sectionIds: Array.from(selectedSections[sid] ?? []),
+    }));
+    setCmrValidation(null);
+    await startGeneration(semesters, true);
   };
+
+  // -------------------------------------------------------------------
+  // Publish confirmation dialog (PART 5)
+  // Fetches current publication state fresh before every confirm, refreshes
+  // the dialogue if anything changed since it opened, and only then calls the
+  // real publication API. Cancel performs no request whatsoever.
+  // -------------------------------------------------------------------
+  const handlePublish = async () => {
+    if (pubVerifying) return;
+    setPubVerifying(true);
+    try {
+      const termId = generation?.termId ?? null;
+      if (!termId) {
+        toast.error('Generation term is not loaded yet');
+        return;
+      }
+      const list = await getGenerations(termId);
+      const currentPublished = (list ?? []).find((g) => g.status === 'PUBLISHED' && g.generationId !== generationId) ?? null;
+      // Baseline: what was ACTUALLY published when the dialog opened. We pin it
+      // to the accurate current generation — never a hand-composed value.
+      const baselinePublished = currentPublished ? toPublicInfoFromPersistedScope(currentPublished, termId) : null;
+      const nextExamName = examTypes.find((et) => et.examTypeId === selectedExamType)?.examTypeName ?? null;
+      const next = toPublicInfo(generation!, nextExamName, termId);
+      setPubDialog({
+        baselinePublished,
+        refreshedPublished: baselinePublished,
+        next,
+        actorRole: pubRoleFor(isHod),
+        step: 'confirm',
+        errorMessage: null,
+      });
+    } catch {
+      toast.error('Could not load the current publication state');
+    } finally {
+      setPubVerifying(false);
+    }
+  };
+
+  const confirmPublishDecisionNow = async () => {
+    if (!pubDialog) return;
+    const { baselinePublished, next, actorRole } = pubDialog;
+    // Fresh re-fetch right before committing: prevents stale confirm if the
+    // currently PUBLISHED generation changed while the dialog was open.
+    const list = await getGenerations(next.termId).catch(() => null);
+    const freshlyFetchedPublished = (list ?? []).find((g) => g.status === 'PUBLISHED' && g.generationId !== generationId) ?? null;
+    const freshPublic = freshlyFetchedPublished ? toPublicInfoFromPersistedScope(freshlyFetchedPublished, next.termId) : null;
+    const decision = confirmPublishDecision({
+      actorRole,
+      next,
+      freshlyFetchedPublished: freshPublic,
+      baselinePublished,
+    });
+    if (decision.action === 'REQUIRES_FRESH_CONFIRMATION') {
+      setPubDialog({ ...pubDialog, refreshedPublished: decision.state.currentPublished, step: 'changed-while-open', errorMessage: null });
+      return;
+    }
+    if (decision.action === 'BLOCKED') {
+      setPubDialog({ ...pubDialog, refreshedPublished: freshPublic, step: decision.state.step, errorMessage: decision.state.errorMessage });
+      return;
+    }
+    setPubDialog({ ...pubDialog, step: 'publishing', errorMessage: null });
+    try {
+      await publishGeneration(generationId);
+      setStatus('PUBLISHED');
+      setPubDialog({ ...pubDialog, step: 'published', errorMessage: null });
+      showPublishedToastOnce();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not publish timetable';
+      setPubDialog({ ...pubDialog, step: 'error', errorMessage: message });
+    }
+  };
+
+
 
   const handleCancelGeneration = () => {
     setConfirmDialog({
@@ -3498,6 +4168,11 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           await cancelGeneration(generationId);
           setStatus('FAILED');
           setSchedules([]);
+          setGeneration((prev) =>
+            prev
+              ? { ...prev, status: 'FAILED', jobState: 'CANCELLED', persistenceStatus: 'FAILED' }
+              : prev,
+          );
           toast.success('Generation cancelled');
         } catch (err) {
           toast.error(err instanceof Error ? err.message : 'Could not cancel generation');
@@ -3538,18 +4213,70 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     setShowGroups(true);
     try {
       if (generation) {
-        setGroups(await getTeachingGroups(generation.termId));
-        const [ass, courses] = await Promise.all([
-          getTeachingAssignments(),
-          getCourses({ unitId: staff.unitId }),
+        // Administrators see every unit's and every term's combined classes; a
+        // HOD sees the combined classes of the timetable they are working on.
+        // The API resolves an exam term to the academic year's base term (the
+        // term that actually owns the teaching data).
+        setGroups(await getTeachingGroups(isAdminViewer ? undefined : generation.termId));
+        const [ass, courses, orgUnits] = await Promise.all([
+          getTeachingAssignments(
+            isAdminViewer ? undefined : { termId: generation.termId }
+          ),
+          getCourses(staff?.unitId ? { unitId: staff.unitId } : undefined),
+          getOrganizationalUnits().catch(() => [] as OrganizationalUnitRecord[]),
         ]);
-        setAssignments(ass.filter((a) => a.termId === generation.termId));
+        // The admin manages classes across terms, so their assignment pool is
+        // not narrowed to a single term. A HOD works in the term the API
+        // resolved for the timetable (an exam term owns no teaching data of
+        // its own).
+        const dataTermId = ass[0]?.termId ?? generation.termId;
+        setAssignments(
+          isAdminViewer ? ass : ass.filter((a) => a.termId === dataTermId)
+        );
         setUnitCourses(courses);
+        setAcademicUnits(
+          orgUnits
+            .filter((u) => (u.unitType ?? '').toUpperCase() === 'ACADEMIC')
+            .sort((a, b) => a.unitName.localeCompare(b.unitName)),
+        );
       }
     } catch {
       toast.error('Could not load combined classes');
     }
   };
+
+  const academicUnitIdSet = useMemo(
+    () => new Set(academicUnits.map((u) => u.unitId)),
+    [academicUnits],
+  );
+
+  const createGroupSemesters = useMemo(() => {
+    const list = (unitCourses ?? []).filter((c) => {
+      if (isAdminViewer && academicUnitIdSet.size > 0 && !academicUnitIdSet.has(c.unitId)) {
+        return false;
+      }
+      if (isAdminViewer && createGroupUnitFilter !== 'all' && c.unitId !== createGroupUnitFilter) {
+        return false;
+      }
+      return true;
+    });
+    return [...new Set(list.map((c) => c.semesterNo))].sort((a, b) => a - b);
+  }, [unitCourses, isAdminViewer, academicUnitIdSet, createGroupUnitFilter]);
+
+  const filteredCreateCourses = useMemo(() => {
+    return (unitCourses ?? []).filter((c) => {
+      if (isAdminViewer && academicUnitIdSet.size > 0 && !academicUnitIdSet.has(c.unitId)) {
+        return false;
+      }
+      if (isAdminViewer && createGroupUnitFilter !== 'all' && c.unitId !== createGroupUnitFilter) {
+        return false;
+      }
+      if (createGroupSemFilter !== 'all' && c.semesterNo !== Number(createGroupSemFilter)) {
+        return false;
+      }
+      return true;
+    });
+  }, [unitCourses, isAdminViewer, academicUnitIdSet, createGroupUnitFilter, createGroupSemFilter]);
 
   const groupCourseAssignments = useMemo(() => {
     if (!groupCourseId) return [];
@@ -3562,16 +4289,20 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       toast.error('Select a course and at least two assignments');
       return;
     }
+    // The combined class lives in the term of the selected assignments (an
+    // exam term's teaching data lives in the academic year's base term).
+    const selected = (assignments ?? []).filter((a) => groupAssignments.has(a.assignmentId));
+    const termId = selected[0]?.termId ?? generation.termId;
     setGroupsSaving(true);
     try {
       await createTeachingGroup({
-        termId: generation.termId,
+        termId,
         courseId: groupCourseId,
         assignmentIds: Array.from(groupAssignments),
       });
       toast.success('Combined class created');
       setGroupAssignments(new Set());
-      setGroups(await getTeachingGroups(generation.termId));
+      setGroups(await getTeachingGroups(isAdminViewer ? undefined : generation.termId));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not create combined class');
     } finally {
@@ -3589,7 +4320,9 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         try {
           await deleteTeachingGroup(group.groupId);
           toast.success('Combined class deleted');
-          if (generation) setGroups(await getTeachingGroups(generation.termId));
+          if (generation) {
+            setGroups(await getTeachingGroups(isAdminViewer ? undefined : generation.termId));
+          }
         } catch (err) {
           toast.error(err instanceof Error ? err.message : 'Could not delete combined class');
         }
@@ -3601,8 +4334,11 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   // already carry unitId/unitName (enriched server-side), so ownership is read
   // from server-supplied data, never from browser-supplied ids.
   const ownGroups = useMemo(
-    () => (groups ?? []).filter((g) => g.members.some((m) => m.unitId === staff.unitId)),
-    [groups, staff.unitId]
+    () =>
+      staff?.unitId
+        ? (groups ?? []).filter((g) => g.members.some((m) => m.unitId === staff.unitId))
+        : groups ?? [],
+    [groups, staff]
   );
 
   // Combined classes from OTHER departments (read-only for this HOD) plus the
@@ -3625,28 +4361,34 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1]));
   }, [groups]);
 
-  // Semester options for the combined-class filter: prefer the generation
-  // scope's semesters, otherwise derive distinct semester numbers from groups.
+  // Semester options for the combined-class filter: the generation scope's
+  // semesters for a HOD, every semester that actually carries a combined class
+  // for an administrator.
   const groupSemesters = useMemo(() => {
-    const source = scope ?? [];
-    const nums = source.length > 0
-      ? source.map((sc) => sc.semesterNo)
-      : (groups ?? []).map((g) => g.semesterNo);
-    return [...new Set(nums)].sort((a, b) => a - b);
-  }, [scope, groups]);
+    const source = isAdminViewer
+      ? (groups ?? []).map((g) => g.semesterNo)
+      : scope && scope.length > 0
+        ? scope.map((sc) => sc.semesterNo)
+        : (groups ?? []).map((g) => g.semesterNo);
+    return [...new Set(source)].sort((a, b) => a - b);
+  }, [scope, groups, isAdminViewer]);
 
-  const scopeGroupFilter = (g: TeachingGroupResponse) =>
-    !scope || scope.some((sc) => sc.semesterNo === g.semesterNo);
+  const scopeGroupFilter = (g: TeachingGroupResponse) => {
+    // Administrators are not bound to one timetable scope — they see every
+    // combined class; a HOD only sees the classes inside their own scope.
+    if (isAdminViewer) return true;
+    return !scope || scope.some((sc) => sc.semesterNo === g.semesterNo);
+  };
 
   const groupsUnitCount = allGroups.filter(
     (g) =>
-      (!scope || scope.some((sc) => sc.semesterNo === g.semesterNo)) &&
+      scopeGroupFilter(g) &&
       (groupsSemFilter === 'all' || g.semesterNo === Number(groupsSemFilter))
   ).length;
 
   const groupsSemCount = allGroups.filter(
     (g) =>
-      (!scope || scope.some((sc) => sc.semesterNo === g.semesterNo)) &&
+      scopeGroupFilter(g) &&
       (groupsUnitFilter === 'all' || (g.members[0]?.unitId ?? '') === groupsUnitFilter)
   ).length;
 
@@ -3660,12 +4402,14 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
     const taken = (groups ?? []).flatMap((g) => g.members.map((m) => m.assignmentId));
     return (assignments ?? []).filter(
       (a) =>
-        a.termId === generation?.termId &&
+        // A combined class always belongs to the term of its own course, which
+        // is not necessarily the term of the timetable that is open.
+        a.termId === group.termId &&
         a.courseId === group.courseId &&
-        a.unitId === staff.unitId &&
+        (!staff?.unitId || a.unitId === staff.unitId) &&
         !taken.includes(a.assignmentId)
     );
-  }, [addToGroupId, groups, assignments, generation?.termId, staff.unitId]);
+  }, [addToGroupId, groups, assignments, staff]);
 
   const handleAddMembers = async () => {
     if (!generation || !addToGroupId || addGroupsSaving) return;
@@ -3679,11 +4423,64 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       toast.success('Sections added to combined class');
       setAddGroupAssignments(new Set());
       setAddToGroupId('');
-      setGroups(await getTeachingGroups(generation.termId));
+      setGroups(await getTeachingGroups(isAdminViewer ? undefined : generation.termId));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not add sections to combined class');
     } finally {
       setAddGroupsSaving(false);
+    }
+  };
+
+  // All active assignments in the edited group's course+term that either
+  // already belong to this group OR are not claimed by another combined class.
+  const editableAssignmentsForGroup = useMemo(() => {
+    if (!editingGroupId) return [];
+    const group = (groups ?? []).find((g) => g.groupId === editingGroupId);
+    if (!group) return [];
+    const takenByOthers = new Set(
+      (groups ?? [])
+        .filter((g) => g.groupId !== editingGroupId)
+        .flatMap((g) => g.members.map((m) => m.assignmentId)),
+    );
+    return (assignments ?? [])
+      .filter(
+        (a) =>
+          a.termId === group.termId &&
+          a.courseId === group.courseId &&
+          (!staff?.unitId || a.unitId === staff.unitId) &&
+          !takenByOthers.has(a.assignmentId),
+      )
+      .sort((a, b) => a.sectionName.localeCompare(b.sectionName));
+  }, [editingGroupId, groups, assignments, staff]);
+
+  const startEditGroup = (group: TeachingGroupResponse) => {
+    if (editingGroupId === group.groupId) {
+      setEditingGroupId('');
+      setEditGroupAssignments(new Set());
+      return;
+    }
+    setAddToGroupId('');
+    setEditingGroupId(group.groupId);
+    setEditGroupAssignments(new Set(group.members.map((m) => m.assignmentId)));
+  };
+
+  const handleSaveEditGroup = async () => {
+    if (!generation || !editingGroupId || editGroupSaving) return;
+    if (editGroupAssignments.size < 2) {
+      toast.error('Select at least two sections for a combined class');
+      return;
+    }
+    setEditGroupSaving(true);
+    try {
+      await updateTeachingGroup(editingGroupId, Array.from(editGroupAssignments));
+      toast.success('Combined class updated');
+      setEditingGroupId('');
+      setEditGroupAssignments(new Set());
+      setGroups(await getTeachingGroups(isAdminViewer ? undefined : generation.termId));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not update combined class');
+    } finally {
+      setEditGroupSaving(false);
     }
   };
 
@@ -3696,6 +4493,24 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   }, [selectedSemesters, selectedSections]);
 
   const isPublished = status === 'PUBLISHED';
+  const labScheduleRows = useMemo(
+    () =>
+      (schedules ?? [])
+        .filter((s) => s.scheduleType === 'COURSE' && s.meetingType === 'LAB')
+        .slice()
+        .sort(
+          (a, b) =>
+            (a.semesterNo ?? 0) - (b.semesterNo ?? 0) ||
+            a.dayOfWeek - b.dayOfWeek ||
+            a.startPeriodNo - b.startPeriodNo,
+        ),
+    [schedules],
+  );
+  // The workspace Lab Schedules tab renders the same read-only grid UI as the
+  // published lab timetable: grouped by lab room by default (semester +
+  // section grouping is one click away via the selector).
+  const [labGroupBy, setLabGroupBy] = useState<LabGroupMode>('room');
+  const labGroups = useMemo(() => groupLabRows(labScheduleRows, labGroupBy), [labScheduleRows, labGroupBy]);
 
   const semesterOptions = useMemo(
     () =>
@@ -3712,13 +4527,22 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
   const activeViewSection = sectionScope ? sectionScope.section : viewSection !== 'all' && sectionOptions.includes(viewSection) ? viewSection : 'all';
   const visibleSchedules = useMemo(
     () =>
-      (schedules ?? []).filter(
-        (s) =>
-          s.scheduleStatus !== 'CANCELLED' &&
-          (s.scheduleType !== 'COURSE' ||
-            ((activeViewSemester === 'all' || s.semesterNo === activeViewSemester) &&
-              (activeViewSection === 'all' || (s.sections ?? []).includes(activeViewSection))))
-      ),
+      (schedules ?? []).filter((s) => {
+        if (s.scheduleStatus === 'CANCELLED') return false;
+        // Fillers that carry their real semester/section attribution must obey
+        // the same scope as courses. Only legacy section-less fillers are
+        // broadcast to every cohort by groupSchedulesByCohort.
+        const semesterNo = typeof s.semesterNo === 'number' ? s.semesterNo : Number(s.semesterNo ?? 0);
+        const sections = (s.sections && s.sections.length > 0 ? s.sections : s.sectionName ? [s.sectionName] : [])
+          .map((x) => String(x).trim())
+          .filter(Boolean);
+        const attributed = semesterNo > 0 && sections.length > 0;
+        if (s.scheduleType !== 'COURSE' && !attributed) return true;
+        return (
+          (activeViewSemester === 'all' || semesterNo === activeViewSemester) &&
+          (activeViewSection === 'all' || sections.includes(activeViewSection))
+        );
+      }),
     [schedules, activeViewSemester, activeViewSection]
   );
   const { periodLabels, lunchLabel } = useTimeSlotLabels();
@@ -3776,7 +4600,15 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <GenerationStatusPill status={status} />
+          <GenerationStatusPill
+            status={status}
+            label={
+              generationInFlight
+                ? (backendStageLabel ?? (validationRunning ? 'Validating' : 'Starting'))
+                : null
+            }
+            busy={generationInFlight}
+          />
           {isHod && (
             <button
               onClick={openGroups}
@@ -3798,11 +4630,11 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
           {status === 'COMPLETED' && canManage && (
             <button
               onClick={handlePublish}
-              disabled={saving}
+              disabled={saving || pubVerifying}
               className="btn btn-sm gap-1.5 border-none text-white cursor-pointer disabled:opacity-50"
               style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
             >
-              {saving ? <Loader2 size={13} className="animate-spin" /> : <CheckCircle2 size={13} />}
+              {pubVerifying || saving ? <Loader2 size={13} className="animate-spin" /> : <CheckCircle2 size={13} />}
               Publish
             </button>
           )}
@@ -3833,29 +4665,83 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         </div>
       )}
 
-      {status === 'FAILED' && generation?.failureReport && !saveError && (
+      {status === 'FAILED' && !saveError && !generationInFlight && (
         <div
+          role="alert"
           className="flex items-start gap-2 px-4 py-3 mb-4"
           style={{ borderRadius: 'var(--radius-md)', background: 'rgba(239,68,68,0.1)', border: '1.5px solid rgba(239,68,68,0.3)' }}
         >
           <AlertTriangle size={14} className="shrink-0 mt-0.5" style={{ color: 'var(--danger)' }} />
-          <div className="flex-1" style={{ fontSize: 12.5, color: 'var(--danger)', whiteSpace: 'pre-line' }}>
-            {generation.failureReport}
+          <div className="flex-1" style={{ fontSize: 12.5, color: 'var(--danger)' }}>
+            <div style={{ fontWeight: 700 }}>Timetable generation failed.</div>
+            <div style={{ whiteSpace: 'pre-line', marginTop: 2 }}>
+              {generation?.failureReport ?? generation?.lastError ?? 'The background worker could not complete this generation. See the history tab or ask an administrator.'}
+            </div>
+            {canManage && snapshotStatus === 'SNAPSHOT_READY' && (
+              <button onClick={handleGenerate} className="btn btn-xs btn-outline gap-1.5 cursor-pointer mt-2" style={{ color: 'var(--danger)', borderColor: 'rgba(220,38,38,0.4)' }}>
+                <RotateCcw size={11} /> Retry generation
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {status === 'GENERATING' && (
-        <div
-          className="flex items-center gap-2.5 px-4 py-3 mb-4"
-          style={{ borderRadius: 'var(--radius-md)', background: 'rgba(217,119,6,0.1)', border: '1.5px solid rgba(217,119,6,0.35)' }}
-        >
-          <Timer size={15} className="animate-pulse" style={{ color: '#d97706' }} />
-          <div style={{ fontSize: 12.5, color: '#b45309', fontWeight: 600 }}>
-            Generating timetable... this may take a minute. The grid updates automatically when it finishes.
+      {(generationInFlight || status === 'PENDING') && (() => {
+        const backendStage = stageProjection;
+        const stage =
+          backendStage && backendStage.label !== 'Draft'
+            ? backendStage
+            : generationStarting || validationRunning
+              ? { label: 'Starting', hint: 'Validating the selected scope and queueing the job…' }
+              : backendStage;
+        const stageLabel = stage?.label ?? 'Draft';
+        const isInFlight = generationInFlight;
+        // Only show elapsed time for a real backend stage; a fresh click on a
+        // COMPLETED generation must not display the previous attempt's age.
+        const startedIso = generation?.attemptStartedAt ?? generation?.startedAt ?? generation?.queuedAt ?? null;
+        const elapsed =
+          isInFlight && stageLabel !== 'Starting' && stageLabel !== 'Draft' && startedIso && nowTick > 0
+            ? formatElapsedMs(nowTick - new Date(startedIso).getTime())
+            : null;
+        const queuedAtMs = generation?.queuedAt ? new Date(generation.queuedAt).getTime() : null;
+        const queueWaitMs = queuedAtMs !== null && nowTick > 0 ? nowTick - queuedAtMs : null;
+        const queueStalled =
+          stageLabel === 'Queued' && queueWaitMs !== null && queueWaitMs >= GENERATION_QUEUE_WARN_MS;
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2.5 px-4 py-3 mb-4"
+            style={{
+              borderRadius: 'var(--radius-md)',
+              background: queueStalled ? 'rgba(239,68,68,0.08)' : 'rgba(217,119,6,0.1)',
+              border: queueStalled ? '1.5px solid rgba(239,68,68,0.35)' : '1.5px solid rgba(217,119,6,0.35)',
+            }}
+          >
+            <Timer size={15} className="animate-pulse" style={{ color: queueStalled ? 'var(--danger)' : '#d97706' }} />
+            <div style={{ fontSize: 12.5, color: queueStalled ? '#b91c1c' : '#b45309', fontWeight: 600, flex: 1 }}>
+              <span>{stageLabel}</span>
+              {stage?.hint ? <span style={{ fontWeight: 500 }}> — {stage.hint}</span> : null}
+              {elapsed ? <span style={{ fontWeight: 500, marginLeft: 6, fontVariantNumeric: 'tabular-nums' }}>Elapsed {elapsed}</span> : null}
+              <span style={{ display: 'block', fontWeight: 500, fontSize: 11.5, color: queueStalled ? '#b91c1c' : '#92400e', marginTop: 2 }}>
+                {isInFlight
+                  ? 'Keep this page open — the timetable appears automatically.'
+                  : 'Nothing is generating yet — press Generate Timetable (nothing else to run).'}
+              </span>
+              {queueStalled && queueWaitMs !== null && (
+                <span style={{ display: 'block', fontWeight: 600, fontSize: 11.5, color: '#b91c1c', marginTop: 3 }}>
+                  Still queued after {formatElapsedMs(queueWaitMs)} — the background worker is not claiming jobs.
+                  Start it with{' '}
+                  <code style={{ fontFamily: 'ui-monospace, monospace', background: 'rgba(239,68,68,0.12)', padding: '0 4px', borderRadius: 3 }}>
+                    npm run worker
+                  </code>{' '}
+                  (development) or check the worker service (production).
+                </span>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {lock && lock.locked && !lockOwned && (
         <div
@@ -3869,6 +4755,29 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         </div>
       )}
 
+      {canManage && !generationInFlight && (status === 'COMPLETED' || status === 'PUBLISHED') && (!lock || !lock.locked) && (
+        <div
+          className="flex items-center gap-2.5 px-4 py-3 mb-4"
+          style={{ borderRadius: 'var(--radius-md)', background: 'rgba(40,114,161,0.06)', border: '1.5px solid rgba(40,114,161,0.25)' }}
+        >
+          <Unlock size={14} style={{ color: 'var(--primary)' }} />
+          <div style={{ fontSize: 12.5, color: 'var(--primary)', fontWeight: 600, flex: '1 1 auto' }}>
+            {status === 'PUBLISHED'
+              ? 'The published timetable is unlocked. Take the lock to rearrange it — every change is live immediately.'
+              : 'The timetable is unlocked. Take the lock to rearrange this draft.'}
+          </div>
+          <button
+            type="button"
+            onClick={takeLock}
+            disabled={takingLock}
+            className="btn btn-xs btn-outline"
+            style={{ flex: '0 0 auto', fontWeight: 600, cursor: 'pointer' }}
+          >
+            {takingLock ? 'Taking lock…' : 'Take Lock'}
+          </button>
+        </div>
+      )}
+
       {canEdit && (
         <div
           className="flex items-center gap-2.5 px-4 py-3 mb-4"
@@ -3876,7 +4785,9 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         >
           <Unlock size={14} style={{ color: 'var(--primary)' }} />
           <div style={{ fontSize: 12.5, color: 'var(--primary)', fontWeight: 600, flex: '1 1 auto' }}>
-            You hold the editing lock — drag schedules to rearrange the draft.
+            {isPublished
+              ? 'You hold the editing lock on the published timetable — drag schedules to rearrange it. Changes are live immediately for every viewer.'
+              : 'You hold the editing lock — drag schedules to rearrange the draft.'}
           </div>
           <button
             type="button"
@@ -3925,7 +4836,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
       )}
 
       <div style={{ display: 'flex', gap: 4, marginBottom: 14, borderBottom: '1px solid var(--surface)' }}>
-        {(['grid', 'history'] as const).map((tab) => (
+        {(['grid', 'labs', 'history'] as const).map((tab) => (
           <button
             key={tab}
             onClick={() => setWorkspaceTab(tab)}
@@ -3945,7 +4856,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
               transition: 'all 0.2s',
             }}
           >
-            {tab === 'grid' ? 'Weekly Grid' : 'Activity'}
+            {tab === 'grid' ? 'Weekly Grid' : tab === 'labs' ? `Lab Schedules (${labScheduleRows.length})` : 'Activity'}
           </button>
         ))}
       </div>
@@ -4049,12 +4960,18 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
 
                 <button
                   onClick={handleGenerate}
-                  disabled={!canEdit || saving || status === 'GENERATING' || snapshotStatus !== 'SNAPSHOT_READY'}
+                  disabled={!canGenerate || saving || validationRunning || snapshotStatus !== 'SNAPSHOT_READY'}
                   className="w-full btn btn-sm gap-1.5 border-none text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', marginTop: 6 }}
                 >
-                  {saving || snapshotStatus === 'SNAPSHOT_PREPARING' ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
-                  {status === 'COMPLETED' ? 'Regenerate' : 'Generate Timetable'}
+                  {generationInFlight || snapshotStatus === 'SNAPSHOT_PREPARING' ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+                  {validationRunning
+                    ? 'Validating…'
+                    : generationInFlight
+                      ? `${backendStageLabel ?? (generationStarting ? 'Starting' : 'Generating')}…`
+                      : status === 'COMPLETED' || status === 'PUBLISHED'
+                        ? 'Regenerate'
+                        : 'Generate Timetable'}
                 </button>
                 <div className="text-center mt-2" style={{ fontSize: 11, color: 'var(--text-lighter)' }}>
                   {snapshotStatus === 'SNAPSHOT_PREPARING' && 'Preparing timetable data…'}
@@ -4086,7 +5003,12 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <CalendarDays size={15} style={{ color: 'var(--primary)' }} />
                 <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--accent)' }}>
-                  Weekly Grid {visibleSchedules ? `(${visibleSchedules.length} schedules${activeViewSemester !== 'all' ? ` · Semester ${activeViewSemester}` : ' · overview'}${activeViewSection !== 'all' ? ` · Section ${activeViewSection}` : ''})` : ''}
+                  Weekly Grid{' '}
+                  {generationInFlight
+                    ? '(generating…)'
+                    : visibleSchedules
+                      ? `(${visibleSchedules.length} schedules${activeViewSemester !== 'all' ? ` · Semester ${activeViewSemester}` : ' · overview'}${activeViewSection !== 'all' ? ` · Section ${activeViewSection}` : ''})`
+                      : ''}
                 </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -4277,7 +5199,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
               </div>
             </div>
             <div style={{ padding: '16px 18px', overflowX: 'auto' }}>
-              {status === 'GENERATING' ? (
+              {generationInFlight ? (
                 <WeeklyGridSkeleton />
               ) : (schedules ?? []).length === 0 ? (
                 <div className="text-center py-16">
@@ -4306,6 +5228,34 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                 />
               )}
             </div>
+          </div>
+        </div>
+      ) : workspaceTab === 'labs' ? (
+        <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '14px 18px', borderBottom: '1px solid var(--surface)', flexWrap: 'wrap' }}>
+            <BookOpen size={15} style={{ color: 'var(--primary)' }} />
+            <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--accent)' }}>Lab Schedules</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-lighter)', fontWeight: 600 }}>{labScheduleRows.length} LAB session{labScheduleRows.length === 1 ? '' : 's'}</span>
+            <select
+              aria-label="Group labs by"
+              value={labGroupBy}
+              onChange={(e) => setLabGroupBy(e.target.value as LabGroupMode)}
+              style={{ marginLeft: 'auto', padding: '7px 10px', borderRadius: 'var(--radius-md)', border: '1.5px solid var(--surface-border)', background: 'var(--divider)', color: 'var(--text)', fontSize: 12, fontWeight: 600, outline: 'none', cursor: 'pointer' }}
+            >
+              <option value="room">Group by: Lab room</option>
+              <option value="cohort">Group by: Semester &amp; section</option>
+            </select>
+          </div>
+          <div style={{ padding: 14 }}>
+            {generationInFlight ? (
+              <WeeklyGridSkeleton />
+            ) : labScheduleRows.length === 0 ? (
+              <div className="text-center py-12" style={{ fontSize: 12.5, color: 'var(--text-lighter)' }}>
+                No LAB sessions in this generation{isHod ? ' — LABs will appear here after generation' : '.'}
+              </div>
+            ) : (
+              <LabScheduleGrids groups={labGroups} periodLabels={periodLabels} lunchLabel={lunchLabel} />
+            )}
           </div>
         </div>
       ) : (
@@ -4338,7 +5288,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
 
       {selectedMeeting && (() => {
         const sm = selectedMeeting as ScheduleResponse;
-        const meetingStaff = sm.staffNames.length > 0 ? sm.staffNames : sm.staffName ? [sm.staffName] : [];
+        const meetingStaff = (sm.staffNames ?? []).length > 0 ? (sm.staffNames ?? []) : sm.staffName ? [sm.staffName] : [];
         const meetingSections = sm.sections?.length ? sm.sections : sm.sectionName ? [sm.sectionName] : [];
         const meetingGroup = sm.teachingGroupId
           ? (groups ?? []).find((g) => g.groupId === sm.teachingGroupId) ?? null
@@ -4626,8 +5576,16 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                     ))}
                   </ul>
                   <p style={{ fontSize: 12.5, color: 'var(--text-light)', margin: '10px 0 0' }}>
-                    You can still force the swap — overlapping classes will be highlighted for manual review.
+                    A written reason is required to force the swap — overlapping classes will be highlighted for manual review.
                   </p>
+                  <input
+                    type="text"
+                    value={forceReason}
+                    onChange={(e) => setForceReason(e.target.value)}
+                    placeholder="Reason for the override (required)"
+                    aria-label="Reason for the override"
+                    style={{ width: '100%', marginTop: 10, fontSize: 13, padding: '8px 12px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--surface-border)', background: 'var(--divider)', color: 'var(--text)', outline: 'none' }}
+                  />
                 </div>
               )}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 18 }}>
@@ -4639,9 +5597,9 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                   Cancel
                 </button>
                 <button
-                  onClick={() => handleSwapConfirm(false)}
-                  disabled={saving}
-                  className="btn btn-sm gap-1.5 border-none text-white cursor-pointer disabled:opacity-50"
+                  onClick={() => handleSwapConfirm(pendingSwap.conflicts ? true : false)}
+                  disabled={saving || (pendingSwap.conflicts != null && !forceReason.trim())}
+                  className="btn btn-sm gap-1.5 border-none text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
                 >
                   {saving ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
@@ -4691,6 +5649,96 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         </div>
       )}
 
+      {pubDialog && (() => {
+        const display = buildPublishDialogDisplay({
+          step: pubDialog.step,
+          currentPublished: pubDialog.refreshedPublished ?? pubDialog.baselinePublished,
+          next: pubDialog.next,
+          demoteNotice: null,
+          errorMessage: pubDialog.errorMessage,
+        }, pubDialog.actorRole);
+        const busy = pubDialog.step === 'publishing';
+        const isChanged = pubDialog.step === 'changed-while-open';
+        const isPublished = pubDialog.step === 'published';
+        const isError = pubDialog.step === 'error' || pubDialog.step === 'unauthorized';
+        const canConfirm = display.canConfirm && !busy && !isPublished;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={MODAL_BACKDROP}>
+            <div className="bg-base-100 w-full max-w-lg" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
+              <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--surface)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)' }}>{display.title}</div>
+                <button onClick={() => setPubDialog(null)} className="btn btn-ghost btn-sm btn-circle cursor-pointer" style={{ color: 'var(--text-light)' }}>
+                  <X size={14} />
+                </button>
+              </div>
+              <div style={{ padding: '16px 20px' }}>
+                {/* Section A: currently published */}
+                <div style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color: 'var(--text-lighter)', marginBottom: 6 }}>Currently Published</div>
+                {display.currentPublished ? (
+                  <div style={{ border: '1px solid var(--surface-border)', borderRadius: 'var(--radius-md)', padding: '10px 12px', marginBottom: 12, background: 'var(--divider)' }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--accent)' }}>{display.currentPublished.generationId}</div>
+                    <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>
+                      Exam Type: {display.currentPublished.examTypeName ?? 'Unknown'} · Term: {display.currentPublished.termId} · Status: {display.currentPublished.status}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-lighter)', marginTop: 2 }}>Academic Year: {display.currentPublished.academicYear ?? '—'}</div>
+                  </div>
+                ) : (
+                  <div style={{ border: '1px solid var(--surface-border)', borderRadius: 'var(--radius-md)', padding: '10px 12px', marginBottom: 12, background: 'var(--divider)', fontSize: 12, color: 'var(--text-lighter)' }}>
+                    No generation is currently published in this term.
+                  </div>
+                )}
+
+                {/* Section B: new publication */}
+                <div style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color: 'var(--text-lighter)', marginBottom: 6 }}>New Publication</div>
+                <div style={{ border: '1px solid var(--surface-border)', borderRadius: 'var(--radius-md)', padding: '10px 12px', marginBottom: 12 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--accent)' }}>{display.nextExamLabel}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>Generation: {display.next.generationId} · Term: {display.next.termId} · Status: {display.next.status}</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-lighter)', marginTop: 2 }}>Academic Year: {display.next.academicYear ?? '—'}</div>
+                </div>
+
+                {/* Section C: warning */}
+                <div style={{ display: 'flex', gap: 8, padding: '10px 12px', borderRadius: 'var(--radius-md)', border: '1.5px solid #fecaca', background: '#fef2f2', marginBottom: 12 }}>
+                  <AlertTriangle size={16} style={{ color: '#b91c1c', flexShrink: 0, marginTop: 2 }} />
+                  <div style={{ fontSize: 12, color: '#991b1b', lineHeight: 1.5 }}>{display.warning}</div>
+                </div>
+
+                {/* Section D: freshness / errors */}
+                {isChanged && (
+                  <div style={{ fontSize: 11.5, color: '#92400e', background: '#fef3c7', border: '1px solid #fde68a', borderRadius: 'var(--radius-md)', padding: '8px 10px', marginBottom: 10 }}>
+                    The currently published generation changed while this dialog was open: <b>{display.currentPublished?.generationId ?? 'none'}</b>. Review the updated state and confirm again.
+                  </div>
+                )}
+                {isError && (
+                  <div style={{ fontSize: 11.5, color: '#991b1b', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 'var(--radius-md)', padding: '8px 10px', marginBottom: 10 }}>
+                    {pubDialog.errorMessage ?? 'Publication is not available for this generation right now.'}
+                  </div>
+                )}
+                {isPublished && (
+                  <div style={{ fontSize: 11.5, color: '#065f46', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 'var(--radius-md)', padding: '8px 10px', marginBottom: 10 }}>
+                    Timetable published successfully.
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button onClick={() => setPubDialog(null)} className="btn btn-ghost btn-sm cursor-pointer" style={{ color: 'var(--text-light)' }}>
+                    Cancel
+                  </button>
+                  <button
+                    onClick={confirmPublishDecisionNow}
+                    disabled={!canConfirm}
+                    className="btn btn-sm gap-1.5 text-white border-none cursor-pointer disabled:opacity-50"
+                    style={{ background: isError || isChanged ? 'linear-gradient(var(--danger), var(--danger-dark))' : 'linear-gradient(var(--primary), var(--primary-dark))' }}
+                  >
+                    {busy ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                    {display.confirmLabel}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {showInvite && activeLobby && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={MODAL_BACKDROP}>
           <div className="bg-base-100 w-full max-w-md" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
@@ -4712,7 +5760,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                 <div className="text-center py-8 text-xs" style={{ color: 'var(--text-lighter)' }}>No staff found</div>
               )}
               {(inviteStaffList ?? [])
-                .filter((s) => s.staffId !== staff.staffId)
+                .filter((s) => s.staffId !== myStaffId)
                 .filter((s) => !activeLobby.members.some((m) => m.staffId === s.staffId))
                 .map((s) => (
                   <div key={s.staffId} className="flex items-center gap-3 py-2.5" style={{ borderBottom: '1px solid var(--divider)' }}>
@@ -4749,23 +5797,40 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
               <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Blocks size={15} style={{ color: 'var(--primary)' }} /> Combined Classes
               </div>
-              <button onClick={() => setShowGroups(false)} className="btn btn-ghost btn-sm btn-circle cursor-pointer" style={{ color: 'var(--text-light)' }}>
-                <X size={15} />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setShowExcelImport(true)}
+                  className="btn btn-xs gap-1 cursor-pointer"
+                  style={{
+                    background: 'var(--divider)',
+                    color: 'var(--primary)',
+                    border: '1px solid var(--surface-border)',
+                    fontWeight: 700,
+                  }}
+                  title="Import Combined Classes, Meeting Requirements & Lecturers from Excel"
+                >
+                  <FileSpreadsheet size={12} /> Import Excel
+                </button>
+                <button onClick={() => setShowGroups(false)} className="btn btn-ghost btn-sm btn-circle cursor-pointer" style={{ color: 'var(--text-light)' }}>
+                  <X size={15} />
+                </button>
+              </div>
             </div>
             <div className="flex-1 overflow-y-auto" style={{ padding: '16px 20px' }}>
               {/* My Unit vs All Units tabs (mirrors the CMR drawer pattern) */}
               <div className="flex gap-1 mb-4 p-1" style={{ background: 'var(--divider)', borderRadius: 'var(--radius-md)' }}>
-                <button
-                  onClick={() => setGroupsTab('myUnit')}
-                  className="flex-1 btn btn-xs gap-1 cursor-pointer"
-                  style={groupsTab === 'myUnit'
-                    ? { background: 'var(--base-100)', color: 'var(--primary)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', fontWeight: 700 }
-                    : { background: 'transparent', color: 'var(--text-light)', border: '1px solid transparent' }}
-                >
-                  {groupsTab === 'myUnit' && <Check size={11} style={{ color: 'var(--primary)' }} />}
-                  My Unit
-                </button>
+                {hasUnitScope && (
+                  <button
+                    onClick={() => setGroupsTab('myUnit')}
+                    className="flex-1 btn btn-xs gap-1 cursor-pointer"
+                    style={groupsTab === 'myUnit'
+                      ? { background: 'var(--base-100)', color: 'var(--primary)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', fontWeight: 700 }
+                      : { background: 'transparent', color: 'var(--text-light)', border: '1px solid transparent' }}
+                  >
+                    {groupsTab === 'myUnit' && <Check size={11} style={{ color: 'var(--primary)' }} />}
+                    My Unit
+                  </button>
+                )}
                 <button
                   onClick={() => setGroupsTab('allUnits')}
                   className="flex-1 btn btn-xs gap-1 cursor-pointer"
@@ -4781,6 +5846,32 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
               {groupsTab === 'myUnit' ? (
                 <>
                   <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--accent)', marginBottom: 10 }}>Create combined class</div>
+                  <div className="relative mb-2.5">
+                    <select
+                      value={createGroupSemFilter}
+                      onChange={(e) => {
+                        setCreateGroupSemFilter(e.target.value);
+                        setGroupCourseId('');
+                        setGroupAssignments(new Set());
+                      }}
+                      className="w-full appearance-none cursor-pointer"
+                      style={{
+                        fontSize: 13,
+                        padding: '8px 30px 8px 12px',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1.5px solid var(--surface-border)',
+                        background: 'var(--divider)',
+                        color: 'var(--text)',
+                        outline: 'none',
+                      }}
+                    >
+                      <option value="all">All semesters</option>
+                      {createGroupSemesters.map((no) => (
+                        <option key={no} value={String(no)}>Semester {no}</option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
+                  </div>
                   <div className="relative mb-3">
                     <select
                       value={groupCourseId}
@@ -4800,8 +5891,8 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                       }}
                     >
                       <option value="">Select course...</option>
-                      {(unitCourses ?? []).map((c) => (
-                        <option key={c.courseId} value={c.courseId}>{c.courseCode} — {c.courseName}</option>
+                      {filteredCreateCourses.map((c) => (
+                        <option key={c.courseId} value={c.courseId}>{c.courseCode} — {c.courseName} (Sem {c.semesterNo})</option>
                       ))}
                     </select>
                     <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
@@ -4861,14 +5952,25 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                     <div key={g.groupId} className="px-3 py-3 mb-2" style={{ borderRadius: 'var(--radius-md)', border: '1.5px solid var(--surface-border)', background: 'var(--divider)' }}>
                       <div className="flex items-center justify-between gap-2 mb-1.5">
                         <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--accent)' }}>{g.groupName}</span>
-                        <button
-                          onClick={() => handleDeleteGroup(g)}
-                          className="btn btn-ghost btn-xs btn-circle cursor-pointer"
-                          style={{ color: 'var(--danger)' }}
-                          title="Delete combined class"
-                        >
-                          <Trash2 size={12} />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => startEditGroup(g)}
+                            className="btn btn-ghost btn-xs gap-1 cursor-pointer"
+                            style={{ color: 'var(--primary)' }}
+                            title="Edit combined class sections"
+                          >
+                            {editingGroupId === g.groupId ? <X size={11} /> : <Pencil size={11} />}
+                            {editingGroupId === g.groupId ? 'Cancel' : 'Edit'}
+                          </button>
+                          <button
+                            onClick={() => handleDeleteGroup(g)}
+                            className="btn btn-ghost btn-xs btn-circle cursor-pointer"
+                            style={{ color: 'var(--danger)' }}
+                            title="Delete combined class"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
                       </div>
                       <div style={{ fontSize: 11, color: 'var(--text-lighter)', marginBottom: 6 }}>
                         {g.courseCode} · Semester {g.semesterNo} · {g.members.length} sections
@@ -4889,8 +5991,45 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                           </span>
                         ))}
                       </div>
+                      {editingGroupId === g.groupId && (
+                        <div className="mt-2 pt-2" style={{ borderTop: '1px dashed var(--surface-border)' }}>
+                          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
+                            Edit combined sections ({editGroupAssignments.size} selected · min 2)
+                          </div>
+                          <div style={{ display: 'grid', gap: 6, marginBottom: 8 }}>
+                            {editableAssignmentsForGroup.map((a) => (
+                              <label key={a.assignmentId} className="flex items-center gap-2 cursor-pointer" style={{ fontSize: 12, color: 'var(--text)' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={editGroupAssignments.has(a.assignmentId)}
+                                  onChange={() => {
+                                    setEditGroupAssignments((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(a.assignmentId)) next.delete(a.assignmentId);
+                                      else next.add(a.assignmentId);
+                                      return next;
+                                    });
+                                  }}
+                                  style={{ accentColor: 'var(--primary)', cursor: 'pointer' }}
+                                />
+                                Section {a.sectionName} — {a.staffName}
+                              </label>
+                            ))}
+                          </div>
+                          <button
+                            onClick={handleSaveEditGroup}
+                            disabled={editGroupSaving || editGroupAssignments.size < 2}
+                            className="w-full btn btn-xs gap-1.5 border-none text-white cursor-pointer disabled:opacity-50"
+                            style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
+                          >
+                            {editGroupSaving ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                            Save changes
+                          </button>
+                        </div>
+                      )}
                       <button
                         onClick={() => {
+                          setEditingGroupId('');
                           setAddToGroupId((prev) => (prev === g.groupId ? '' : g.groupId));
                           setAddGroupAssignments(new Set());
                         }}
@@ -4949,9 +6088,149 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                 </>
               ) : (
                 <>
+                  {isAdminViewer && (
+                    <div className="mb-5 pb-4" style={{ borderBottom: '1px solid var(--surface)' }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--accent)', marginBottom: 10 }}>
+                        Create combined class
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                        <div className="relative flex-1">
+                          <select
+                            aria-label="Filter by academic faculty or department"
+                            value={createGroupUnitFilter}
+                            onChange={(e) => {
+                              setCreateGroupUnitFilter(e.target.value);
+                              setCreateGroupSemFilter('all');
+                              setGroupCourseId('');
+                              setGroupAssignments(new Set());
+                            }}
+                            className="w-full appearance-none cursor-pointer"
+                            style={{
+                              fontSize: 12.5,
+                              padding: '8px 28px 8px 10px',
+                              borderRadius: 'var(--radius-md)',
+                              border: '1.5px solid var(--surface-border)',
+                              background: 'var(--divider)',
+                              color: 'var(--text)',
+                              outline: 'none',
+                            }}
+                          >
+                            <option value="all">All faculties / depts</option>
+                            {academicUnits.map((u) => (
+                              <option key={u.unitId} value={u.unitId}>
+                                {u.unitName}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown size={13} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
+                        </div>
+                        <div className="relative" style={{ width: 132 }}>
+                          <select
+                            aria-label="Filter by semester"
+                            value={createGroupSemFilter}
+                            onChange={(e) => {
+                              setCreateGroupSemFilter(e.target.value);
+                              setGroupCourseId('');
+                              setGroupAssignments(new Set());
+                            }}
+                            className="w-full appearance-none cursor-pointer"
+                            style={{
+                              fontSize: 12.5,
+                              padding: '8px 28px 8px 10px',
+                              borderRadius: 'var(--radius-md)',
+                              border: '1.5px solid var(--surface-border)',
+                              background: 'var(--divider)',
+                              color: 'var(--text)',
+                              outline: 'none',
+                            }}
+                          >
+                            <option value="all">All semesters</option>
+                            {createGroupSemesters.map((no) => (
+                              <option key={no} value={String(no)}>
+                                Semester {no}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown size={13} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
+                        </div>
+                      </div>
+                      <div className="relative mb-3">
+                        <select
+                          value={groupCourseId}
+                          onChange={(e) => {
+                            setGroupCourseId(e.target.value);
+                            setGroupAssignments(new Set());
+                          }}
+                          className="w-full appearance-none cursor-pointer"
+                          style={{
+                            fontSize: 13,
+                            padding: '8px 30px 8px 12px',
+                            borderRadius: 'var(--radius-md)',
+                            border: '1.5px solid var(--surface-border)',
+                            background: 'var(--divider)',
+                            color: 'var(--text)',
+                            outline: 'none',
+                          }}
+                        >
+                          <option value="">Select course...</option>
+                          {filteredCreateCourses.map((c) => (
+                            <option key={c.courseId} value={c.courseId}>
+                              {c.courseCode} — {c.courseName} (Sem {c.semesterNo})
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
+                      </div>
+                      {groupCourseId && (
+                        <div className="mb-3">
+                          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
+                            Sections to combine ({groupAssignments.size} selected)
+                          </div>
+                          <div style={{ display: 'grid', gap: 6 }}>
+                            {groupCourseAssignments.length === 0 && (
+                              <div style={{ fontSize: 11.5, color: 'var(--text-lighter)' }}>
+                                No teaching assignments for this course
+                              </div>
+                            )}
+                            {groupCourseAssignments.map((a) => (
+                              <label key={a.assignmentId} className="flex items-center gap-2 cursor-pointer" style={{ fontSize: 12, color: 'var(--text)' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={groupAssignments.has(a.assignmentId)}
+                                  onChange={() => {
+                                    setGroupAssignments((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(a.assignmentId)) next.delete(a.assignmentId);
+                                      else next.add(a.assignmentId);
+                                      return next;
+                                    });
+                                  }}
+                                  style={{ accentColor: 'var(--primary)', cursor: 'pointer' }}
+                                />
+                                Section {a.sectionName} — {a.staffName}
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <button
+                        onClick={handleCreateGroup}
+                        disabled={groupsSaving}
+                        className="w-full btn btn-sm gap-1.5 border-none text-white cursor-pointer disabled:opacity-50"
+                        style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
+                      >
+                        {groupsSaving ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
+                        Create combined class
+                      </button>
+                    </div>
+                  )}
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10.5, fontWeight: 600, color: 'var(--text-lighter)', marginBottom: 12 }}>
                     <Eye size={12} style={{ color: 'var(--text-lighter)' }} />
-                    <span>Other units are view only — cross-unit read access. Your own classes remain editable.</span>
+                    <span>
+                      {isAdminViewer
+                        ? 'Administrator view — create, edit, or delete combined classes across all faculties.'
+                        : 'Other units are view only — cross-unit read access. Your own faculty classes remain editable.'}
+                    </span>
                   </div>
                   <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
                     <div className="relative flex-1">
@@ -5046,7 +6325,17 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                           {isOwn && (
                             <div className="flex items-center gap-1 shrink-0">
                               <button
+                                onClick={() => startEditGroup(g)}
+                                className="btn btn-ghost btn-xs gap-1 cursor-pointer"
+                                style={{ color: 'var(--primary)' }}
+                                title="Edit combined class sections"
+                              >
+                                {editingGroupId === g.groupId ? <X size={11} /> : <Pencil size={11} />}
+                                {editingGroupId === g.groupId ? 'Cancel' : 'Edit'}
+                              </button>
+                              <button
                                 onClick={() => {
+                                  setEditingGroupId('');
                                   setAddToGroupId((prev) => (prev === g.groupId ? '' : g.groupId));
                                   setAddGroupAssignments(new Set());
                                 }}
@@ -5054,7 +6343,7 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                                 style={{ color: 'var(--primary)' }}
                               >
                                 {addToGroupId === g.groupId ? <X size={11} /> : <Plus size={11} />}
-                                {addToGroupId === g.groupId ? 'Cancel' : 'Add Course'}
+                                {addToGroupId === g.groupId ? 'Cancel' : 'Add'}
                               </button>
                               <button
                                 onClick={() => handleDeleteGroup(g)}
@@ -5087,6 +6376,42 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
                             </span>
                           ))}
                         </div>
+                        {isOwn && editingGroupId === g.groupId && (
+                          <div className="mt-2 pt-2" style={{ borderTop: '1px dashed var(--surface-border)' }}>
+                            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
+                              Edit combined sections ({editGroupAssignments.size} selected · min 2)
+                            </div>
+                            <div style={{ display: 'grid', gap: 6, marginBottom: 8 }}>
+                              {editableAssignmentsForGroup.map((a) => (
+                                <label key={a.assignmentId} className="flex items-center gap-2 cursor-pointer" style={{ fontSize: 12, color: 'var(--text)' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={editGroupAssignments.has(a.assignmentId)}
+                                    onChange={() => {
+                                      setEditGroupAssignments((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(a.assignmentId)) next.delete(a.assignmentId);
+                                        else next.add(a.assignmentId);
+                                        return next;
+                                      });
+                                    }}
+                                    style={{ accentColor: 'var(--primary)', cursor: 'pointer' }}
+                                  />
+                                  Section {a.sectionName} — {a.staffName}
+                                </label>
+                              ))}
+                            </div>
+                            <button
+                              onClick={handleSaveEditGroup}
+                              disabled={editGroupSaving || editGroupAssignments.size < 2}
+                              className="w-full btn btn-xs gap-1.5 border-none text-white cursor-pointer disabled:opacity-50"
+                              style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))' }}
+                            >
+                              {editGroupSaving ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                              Save changes
+                            </button>
+                          </div>
+                        )}
                         {isOwn && addToGroupId === g.groupId && (
                           <div className="mt-2 pt-2" style={{ borderTop: '1px dashed var(--surface-border)' }}>
                             <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
@@ -5144,6 +6469,30 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
         </div>
       )}
 
+      {showExcelImport && (
+        <CurriculumExcelImportModal
+          open={showExcelImport}
+          onClose={() => setShowExcelImport(false)}
+          termId={generation?.termId ?? null}
+          isAdmin={isAdminViewer}
+          staff={staff ? { unitId: staff.unitId, unitName: staff.unitName } : null}
+          onImported={() => {
+            setCmrRefreshKey((k) => k + 1);
+            if (generation) {
+              getTeachingGroups(isAdminViewer ? undefined : generation.termId)
+                .then(setGroups)
+                .catch(() => {});
+              getTeachingAssignments(isAdminViewer ? undefined : { termId: generation.termId })
+                .then((ass) => {
+                  const dataTermId = ass[0]?.termId ?? generation.termId;
+                  setAssignments(isAdminViewer ? ass : ass.filter((a) => a.termId === dataTermId));
+                })
+                .catch(() => {});
+            }
+          }}
+        />
+      )}
+
       {showCmr && generation && (
         <div className="fixed inset-0 z-50 flex items-center justify-end" style={{ background: 'rgba(9, 25, 35, 0.35)', backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' }}>
           <div className="h-full w-full max-w-[440px] bg-base-100 flex flex-col" style={{ borderLeft: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-lg)' }}>
@@ -5151,18 +6500,130 @@ export function SharedTimetableWorkspace({ generationId, onBack, onNotFound, ini
               <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
                 <BookOpen size={15} style={{ color: 'var(--primary)' }} /> Meeting Requirements
               </div>
-              <button onClick={() => setShowCmr(false)} className="btn btn-ghost btn-sm btn-circle cursor-pointer" style={{ color: 'var(--text-light)' }}>
-                <X size={15} />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setShowExcelImport(true)}
+                  className="btn btn-xs gap-1 cursor-pointer"
+                  style={{
+                    background: 'var(--divider)',
+                    color: 'var(--primary)',
+                    border: '1px solid var(--surface-border)',
+                    fontWeight: 700,
+                  }}
+                  title="Import Meeting Requirements, Combined Classes & Lecturers from Excel"
+                >
+                  <FileSpreadsheet size={12} /> Import Excel
+                </button>
+                <button onClick={() => setShowCmr(false)} className="btn btn-ghost btn-sm btn-circle cursor-pointer" style={{ color: 'var(--text-light)' }}>
+                  <X size={15} />
+                </button>
+              </div>
             </div>
             <div className="flex-1 overflow-y-auto">
-              <CourseRequirementsPanel
-                unitId={staff.unitId}
-                lobbyId={lobby?.lobbyId ?? null}
-                semesters={(scope ?? []).map((sc) => ({ semesterId: sc.semesterId, semesterNo: sc.semesterNo }))}
-              />
+              {session?.role === 'admin' ? (
+                <CourseRequirementsPanel
+                  key={`admin-${cmrRefreshKey}`}
+                  unitId="all"
+                  staff={staff}
+                  lobbyId={lobby?.lobbyId ?? null}
+                  semesters={(scope ?? []).map((sc) => ({ semesterId: sc.semesterId, semesterNo: sc.semesterNo }))}
+                />
+              ) : staff && staff.unitId ? (
+                <CourseRequirementsPanel
+                  key={`hod-${cmrRefreshKey}`}
+                  unitId={staff.unitId}
+                  staff={staff}
+                  lobbyId={lobby?.lobbyId ?? null}
+                  semesters={(scope ?? []).map((sc) => ({ semesterId: sc.semesterId, semesterNo: sc.semesterNo }))}
+                />
+              ) : (
+                <div style={{ padding: '24px 20px', fontSize: 13, color: 'var(--text-light)' }}>
+                  Meeting requirements are shown per department — open this panel as a staff
+                  member of a department to edit them.
+                </div>
+              )}
             </div>
           </div>
+        </div>
+      )}
+      {cmrValidation && (
+        <div className="modal modal-open modal-middle" role="dialog" aria-modal="true">
+          <div className="modal-box max-w-2xl">
+            <h3 className="text-lg font-bold flex items-center gap-2">
+              {cmrValidation.status === 'INVALID' ? (
+                <XCircle size={18} className="text-error" />
+              ) : (
+                <AlertTriangle size={18} className="text-warning" />
+              )}
+              {cmrValidation.status === 'INVALID'
+                ? 'Generation blocked by course requirements'
+                : 'Course requirements need a closer look'}
+            </h3>
+            <p className="py-2 text-sm text-base-content/70">
+              {cmrValidation.status === 'INVALID'
+                ? 'The selected scope contains meeting requirements that cannot be scheduled under the current hard constraints. Generation cannot start until these are corrected.'
+                : 'The selected scope contains meeting requirements that are schedulable but may make generation slow or unstable. Review them, then confirm to continue.'}
+            </p>
+            <div className="text-xs text-base-content/60 mb-3">
+              Checked {cmrValidation.summary.courses} course(s), {cmrValidation.summary.sections} section(s), {cmrValidation.summary.units} scheduling unit(s) — {cmrValidation.summary.errors} blocking issue(s), {cmrValidation.summary.warnings} warning(s).
+            </div>
+            <div className="flex flex-col gap-3 max-h-[45vh] overflow-y-auto">
+              {cmrValidation.issues.map((issue) => (
+                <div
+                  key={`${issue.code}-${issue.courseId}-${issue.sectionIds.join(',')}`}
+                  className={`alert ${issue.severity === 'DEFINITE_INVALID' ? 'alert-error' : 'alert-warning'} items-start`}
+                >
+                  <div className="w-full">
+                    <div className="flex flex-wrap items-center gap-2 mb-1">
+                      <span className="badge badge-sm">
+                        {issue.severity === 'DEFINITE_INVALID' ? 'Blocking' : 'Warning'}
+                      </span>
+                      <span className="font-semibold text-sm">{issue.courseCode}</span>
+                      {issue.sectionIds.length > 0 && (
+                        <span className="text-xs opacity-70">
+                          Section(s): {issue.sectionIds.join(', ')}
+                        </span>
+                      )}
+                      {issue.meetingTypes.length > 0 && (
+                        <span className="text-xs opacity-70">
+                          Meeting type(s): {issue.meetingTypes.join(', ')}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-sm">{issue.message}</p>
+                    <p className="text-xs mt-1 opacity-80"><strong>Impact:</strong> {issue.impact}</p>
+                    <p className="text-xs mt-1 opacity-80"><strong>Suggested fix:</strong> {issue.suggestion}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="modal-action">
+              <button
+                className="btn btn-outline"
+                onClick={() => setCmrValidation(null)}
+                disabled={saving}
+              >
+                {cmrValidation.status === 'INVALID' ? 'Close' : 'Cancel'}
+              </button>
+              {cmrValidation.status === 'WARNING' && (
+                <button
+                  className="btn"
+                  onClick={handleContinueAfterWarnings}
+                  disabled={saving || validationRunning}
+                >
+                  {saving ? <Loader2 size={14} className="animate-spin" /> : null}
+                  Continue generation anyway
+                </button>
+              )}
+            </div>
+          </div>
+          <button
+            className="modal-backdrop"
+            aria-label="Close validation result"
+            onClick={() => setCmrValidation(null)}
+          >
+            close
+          </button>
         </div>
       )}
     </div>
@@ -5405,7 +6866,15 @@ function GeneratedTimetablesCard({
   onView: (generationId: string) => void;
   onDelete: (generation: GenerationSessionResponse) => void;
 }) {
-  const sorted = [...generations].sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+  const activityMs = (g: GenerationSessionResponse) => {
+    const raw = g.updatedAt ?? g.finishedAt ?? g.createdAt;
+    const ms = raw ? new Date(raw).getTime() : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const sorted = [...generations].sort((a, b) => activityMs(b) - activityMs(a));
+  const recentlyGenerated = sorted
+    .filter((g) => g.status === 'COMPLETED' || g.status === 'PUBLISHED' || Boolean(g.updatedAt))
+    .slice(0, 3);
   return (
     <div className="bg-base-100 backdrop-blur-xl" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden' }}>
       <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--surface)' }}>
@@ -5417,34 +6886,111 @@ function GeneratedTimetablesCard({
         {sorted.length === 0 && (
           <div style={{ fontSize: 12.5, color: 'var(--text-lighter)' }}>No generation sessions yet</div>
         )}
-        {sorted.map((g) => (
-          <div key={g.generationId} className="flex items-center justify-between gap-3 py-2.5" style={{ borderBottom: '1px solid var(--divider)' }}>
-            <div className="min-w-0">
-              <div className="truncate" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text)' }}>{g.academicYear}</div>
-              <div className="truncate" style={{ fontSize: 11, color: 'var(--text-lighter)' }}>by {g.generatedByStaffNo} · {timeLabel(new Date(g.createdAt).getTime())}</div>
+        {recentlyGenerated.length > 0 && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: '10px 12px',
+              borderRadius: 'var(--radius-md)',
+              background: 'rgba(40, 114, 161, 0.06)',
+              border: '1px solid rgba(40, 114, 161, 0.2)',
+            }}
+          >
+            <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--primary)', textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: 6 }}>
+              Recently Generated
             </div>
-            <GenerationStatusPill status={g.status} />
-            {canManage && (g.status === 'COMPLETED' || g.status === 'PUBLISHED') && (
-              <button
-                onClick={() => onView(g.generationId)}
-                className="btn btn-ghost btn-xs gap-1 cursor-pointer shrink-0"
-                style={{ color: 'var(--primary)' }}
-              >
-                <Eye size={12} /> View
-              </button>
-            )}
-            {canManage && (g.status === 'PENDING' || g.status === 'FAILED') && (
-              <button
-                onClick={() => onDelete(g)}
-                className="btn btn-ghost btn-xs btn-circle cursor-pointer shrink-0"
-                style={{ color: 'var(--danger)' }}
-                title="Delete generation"
-              >
-                <Trash2 size={12} />
-              </button>
-            )}
+            <div style={{ display: 'grid', gap: 6 }}>
+              {recentlyGenerated.map((g, idx) => {
+                const updatedTs = g.updatedAt ?? g.finishedAt ?? g.createdAt;
+                const updater = g.updatedByName || g.generatedByStaffNo || g.updatedByRole || g.generatedByRole || null;
+                return (
+                  <div
+                    key={`lec-recent-${g.generationId}`}
+                    className="flex items-center justify-between gap-2"
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--base-100)',
+                      border: '1px solid var(--surface-border)',
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--accent)' }}>{g.academicYear}</span>
+                        {idx === 0 && (
+                          <span style={{ fontSize: 9.5, fontWeight: 700, padding: '1px 6px', borderRadius: 999, background: 'rgba(16,185,129,0.14)', color: '#059669' }}>
+                            Latest
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate" style={{ fontSize: 10.5, color: 'var(--text-light)' }}>
+                        Updated {new Date(updatedTs).toLocaleString()}
+                        {updater ? ` · by ${updater}` : ''}
+                      </div>
+                    </div>
+                    {canManage && (g.status === 'COMPLETED' || g.status === 'PUBLISHED') && (
+                      <button
+                        onClick={() => onView(g.generationId)}
+                        className="btn btn-ghost btn-xs gap-1 cursor-pointer shrink-0"
+                        style={{ color: 'var(--primary)' }}
+                      >
+                        <Eye size={12} /> View
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        ))}
+        )}
+        {sorted.map((g, idx) => {
+          const updatedTs = g.updatedAt ?? g.finishedAt ?? null;
+          return (
+            <div key={g.generationId} className="flex items-center justify-between gap-3 py-2.5" style={{ borderBottom: '1px solid var(--divider)' }}>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="truncate" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text)' }}>{g.academicYear}</span>
+                  {idx === 0 && updatedTs && (
+                    <span style={{ fontSize: 9.5, fontWeight: 700, padding: '1px 6px', borderRadius: 999, background: 'rgba(40,114,161,0.12)', color: 'var(--primary)' }}>
+                      Recently Updated
+                    </span>
+                  )}
+                </div>
+                <div className="truncate" style={{ fontSize: 11, color: 'var(--text-lighter)' }}>
+                  Created {new Date(g.createdAt).toLocaleString()}
+                  {g.generatedByStaffNo ? ` · by ${g.generatedByStaffNo}` : g.generatedByRole ? ` · by ${g.generatedByRole}` : ''}
+                </div>
+                {updatedTs && (
+                  <div className="truncate" style={{ fontSize: 11, color: 'var(--text-light)' }}>
+                    Updated {new Date(updatedTs).toLocaleString()}
+                    {g.updatedByName ? ` · by ${g.updatedByName}` : ''}
+                    {g.updatedByRole ? ` (${g.updatedByRole})` : ''}
+                  </div>
+                )}
+              </div>
+              <GenerationStatusPill status={g.status} />
+              {canManage && (g.status === 'COMPLETED' || g.status === 'PUBLISHED') && (
+                <button
+                  onClick={() => onView(g.generationId)}
+                  className="btn btn-ghost btn-xs gap-1 cursor-pointer shrink-0"
+                  style={{ color: 'var(--primary)' }}
+                >
+                  <Eye size={12} /> View
+                </button>
+              )}
+              {canManage && (g.status === 'PENDING' || g.status === 'FAILED') && (
+                <button
+                  onClick={() => onDelete(g)}
+                  className="btn btn-ghost btn-xs btn-circle cursor-pointer shrink-0"
+                  style={{ color: 'var(--danger)' }}
+                  title="Delete generation"
+                >
+                  <Trash2 size={12} />
+                </button>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -5467,9 +7013,11 @@ export function TimetableGenerationSection() {
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [showInvite, setShowInvite] = useState(false);
+  const [showHubExcelImport, setShowHubExcelImport] = useState(false);
   const [inviteStaffList, setInviteStaffList] = useState<StaffRecord[] | null>(null);
   const [inviteBusy, setInviteBusy] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  const { user: session } = useSession();
 
   const isHod = staff ? staff.positions.includes('HOD') : false;
   const activeLobby = lobbies?.find((l) => l.status === 'OPEN' || l.status === 'GENERATING') ?? null;
@@ -5494,8 +7042,9 @@ export function TimetableGenerationSection() {
         apiFetch<AcademicTermRecord[]>('/api/terms'),
       ]);
       setStaff(staffRecord);
-      setTerms(termList);
-      const active = termList.find((t) => t.status === 'ACTIVE') ?? termList[0];
+      const displayTerms = filterDisplayTerms(termList);
+      setTerms(displayTerms);
+      const active = displayTerms.find((t) => t.status === 'ACTIVE') ?? pickDefaultTerm(displayTerms);
       setActiveTermId((prev) => prev || active?.termId || '');
       setLoading(false);
     } catch (e) {
@@ -5785,6 +7334,7 @@ onNotFound={(goneId) => {
             load();
           }}
           staff={staff}
+          initialExamTypeId={terms.find((t) => t.termId === activeTermId)?.examTypeId ?? null}
       />
     );
   }
@@ -5800,32 +7350,56 @@ onNotFound={(goneId) => {
             Create, collaborate and publish the weekly timetable with your teaching staff
           </p>
         </div>
-        {terms.length > 0 && (
-          <div className="relative">
-            <select
-              value={activeTermId}
-              onChange={(e) => setActiveTermId(e.target.value)}
-              className="appearance-none cursor-pointer"
+        <div className="flex items-center gap-2 flex-wrap">
+          {isHod && (
+            <button
+              onClick={() => setShowHubExcelImport(true)}
+              className="btn btn-sm gap-1.5 cursor-pointer"
               style={{
-                fontSize: 13,
-                fontWeight: 600,
-                padding: '8px 30px 8px 12px',
-                borderRadius: 'var(--radius-md)',
-                border: '1.5px solid var(--surface-border)',
                 background: 'var(--divider)',
-                color: 'var(--text)',
-                outline: 'none',
+                color: 'var(--primary)',
+                border: '1.5px solid var(--surface-border)',
+                fontWeight: 700,
               }}
+              title="Import Meeting Requirements, Combined Classes & Lecturers from Excel"
             >
-              {terms.map((t) => (
-                <option key={t.termId} value={t.termId}>
-                  {t.academicYear} {t.status === 'ACTIVE' ? '· Active' : ''}
-                </option>
-              ))}
-            </select>
-            <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
-          </div>
-        )}
+              <FileSpreadsheet size={14} /> Import Excel (CMR &amp; Combined)
+            </button>
+          )}
+          {terms.length > 0 && (
+            <div className="relative">
+              <select
+                value={activeTermId}
+                onChange={(e) => setActiveTermId(e.target.value)}
+                className="appearance-none cursor-pointer"
+                style={{
+                  fontSize: 13,
+                  fontWeight: 600,
+                  padding: '8px 30px 8px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  border: '1.5px solid var(--surface-border)',
+                  background: 'var(--divider)',
+                  color: 'var(--text)',
+                  outline: 'none',
+                }}
+              >
+                {terms.map((t) => {
+                  const examLabel = t.examTypeId
+                    ? t.examTypeId.toLowerCase().includes('final')
+                      ? 'Final Exam'
+                      : 'Midterm Exam'
+                    : 'Base Term';
+                  return (
+                    <option key={t.termId} value={t.termId}>
+                      {academicYearLabel(t.academicYear)} · {examLabel}{t.status === 'ACTIVE' ? ' (Active)' : ''}
+                    </option>
+                  );
+                })}
+              </select>
+              <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
+            </div>
+          )}
+        </div>
       </div>
 
       {error && !staff && (
@@ -5908,6 +7482,19 @@ onNotFound={(goneId) => {
           />
           <PastLobbiesCard lobbies={pastLobbies} />
         </div>
+      )}
+
+      {showHubExcelImport && isHod && (
+        <CurriculumExcelImportModal
+          open={showHubExcelImport}
+          onClose={() => setShowHubExcelImport(false)}
+          termId={activeTermId || null}
+          isAdmin={session?.role === 'admin'}
+          staff={staff ? { unitId: staff.unitId, unitName: staff.unitName } : null}
+          onImported={() => {
+            void load();
+          }}
+        />
       )}
 
       {showInvite && activeLobby && (
@@ -6006,14 +7593,34 @@ export function TimetableSection() {
   const terms = useUniversityData<AcademicTermRecord[]>(
     useCallback(() => apiFetch<AcademicTermRecord[]>('/api/terms'), [])
   );
+  const termOptions = useMemo(() => filterDisplayTerms(terms.data), [terms.data]);
   const [termId, setTermId] = useState('');
   useEffect(() => {
-    if (!termId && terms.data && terms.data.length > 0) {
-      const active = terms.data.find((t) => t.status === 'ACTIVE') ?? terms.data[0];
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- default to active term
-      setTermId(active.termId);
-    }
-  }, [terms.data, termId]);
+    if (termId || termOptions.length === 0) return undefined;
+    let alive = true;
+    (async () => {
+      try {
+        const lists = await Promise.all(
+          termOptions.map((t) => getGenerations(t.termId).catch(() => [] as GenerationSessionResponse[])),
+        );
+        if (!alive) return;
+        const withPublished = termOptions
+          .map((t, i) => ({ t, published: (lists[i] ?? []).find((g) => g.status === 'PUBLISHED') }))
+          .filter((x): x is { t: AcademicTermRecord; published: GenerationSessionResponse } => Boolean(x.published));
+        if (withPublished.length > 0) {
+          withPublished.sort((a, b) => String(b.published.publishedAt ?? '').localeCompare(String(a.published.publishedAt ?? '')));
+          setTermId(withPublished[0].t.termId);
+        } else {
+          setTermId(termOptions[0].termId);
+        }
+      } catch {
+        if (alive) setTermId(termOptions[0].termId);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [termOptions, termId]);
   const schedules = useUniversityData<ScheduleResponse[]>(
     useCallback(
       () => (termId ? getPublishedSchedules(termId) : Promise.resolve([])),
@@ -6080,7 +7687,7 @@ export function TimetableSection() {
           <h1 style={{ fontSize: 26, fontWeight: 700, color: 'var(--accent)', margin: 0 }}>Timetable</h1>
           <p style={{ fontSize: 14, color: 'var(--text-light)', margin: '4px 0 0' }}>Your weekly lecture and lab schedule</p>
         </div>
-        {terms.data && terms.data.length > 0 && (
+        {termOptions.length > 0 && (
           <div className="relative">
             <select
               value={termId}
@@ -6097,11 +7704,18 @@ export function TimetableSection() {
                 outline: 'none',
               }}
             >
-              {terms.data.map((t) => (
-                <option key={t.termId} value={t.termId}>
-                  {t.academicYear} {t.status === 'ACTIVE' ? '· Active' : ''}
-                </option>
-              ))}
+              {termOptions.map((t) => {
+                const examLabel = t.examTypeId
+                  ? t.examTypeId.toLowerCase().includes('final')
+                    ? 'Final Exam'
+                    : 'Midterm Exam'
+                  : 'Base Term';
+                return (
+                  <option key={t.termId} value={t.termId}>
+                    AY {academicYearLabel(t.academicYear)} — {examLabel}{t.status === 'ACTIVE' ? ' (Active)' : ''}
+                  </option>
+                );
+              })}
             </select>
             <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-lighter)' }} />
           </div>
@@ -6224,9 +7838,19 @@ export function AnnouncementsSection() {
 
 export function SettingsSection() {
   const [settingsTab, setSettingsTab] = useState('Profile');
-  const [notifPrefs, setNotifPrefs] = useState({ push: true, emailDigest: false, messageAlerts: true, eventReminders: true });
   const { user: session } = useSession();
   const { profile, loading } = useMyProfile();
+  const {
+    settings: userSettings,
+    loading: settingsLoading,
+    savingProfile,
+    savingNotifications,
+    setProfileField,
+    setNotification,
+    cancelProfile,
+    saveProfile,
+    saveNotifications,
+  } = useUserSettings();
   const me = session?.email ?? '';
   const name = profile?.name || session?.name || 'User';
 
@@ -6263,29 +7887,30 @@ export function SettingsSection() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
               <div style={{ marginBottom: 16 }}>
                 <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Full Name</label>
-                <input type="text" defaultValue={name} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                <input type="text" value={name} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
               </div>
               <div style={{ marginBottom: 16 }}>
                 <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Email Address</label>
-                <input type="email" defaultValue={me} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                <input type="email" value={me} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
               </div>
               <div style={{ marginBottom: 16 }}>
                 <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Department</label>
-                <input type="text" defaultValue={profile?.unit || ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                <input type="text" value={profile?.unit || ''} readOnly style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--surface)', fontSize: 13, color: 'var(--text-light)', cursor: 'not-allowed' }} />
               </div>
               <div style={{ marginBottom: 16 }}>
                 <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>Phone Number</label>
-                <input type="text" defaultValue={profile?.phone || ''} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
+                <input type="tel" value={userSettings.profile.phone} onChange={(e) => setProfileField('phone', e.target.value)} placeholder={profile?.phone || 'Enter a phone number'} style={{ width: '100%', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--secondary)', background: 'var(--secondary-lighter)', fontSize: 13, color: 'var(--text)' }} />
               </div>
             </div>
             )}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 18, borderTop: '1px solid var(--surface)' }}>
-              <button style={{ background: 'transparent', color: 'var(--text-light)', border: 'none', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 18, borderTop: '1px solid var(--surface)', alignItems: 'center' }}>
+              {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+              <button onClick={cancelProfile} disabled={savingProfile} style={{ background: 'transparent', color: 'var(--text-light)', border: 'none', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
                 onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--surface)'; e.currentTarget.style.color = 'var(--primary)'; }}
                 onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = 'var(--text-light)'; }}>Cancel</button>
-              <button style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)' }}
+              <button onClick={() => void saveProfile()} disabled={savingProfile || settingsLoading} style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', opacity: savingProfile || settingsLoading ? 0.6 : 1 }}
                 onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-1px)'; e.currentTarget.style.boxShadow = '0 6px 20px rgba(35, 96, 138,0.4)'; }}
-                onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = '0 4px 14px rgba(35, 96, 138,0.3)'; }}>Save Changes</button>
+                onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = '0 4px 14px rgba(35, 96, 138,0.3)'; }}>{savingProfile ? 'Saving...' : 'Save Changes'}</button>
             </div>
           </div>
         </div>
@@ -6301,12 +7926,19 @@ export function SettingsSection() {
                   <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--accent)' }}>{label}</div>
                   <div style={{ fontSize: 12, color: 'var(--text-lighter)', marginTop: 2 }}>{desc}</div>
                 </div>
-                <button onClick={() => setNotifPrefs(prev => ({ ...prev, [key]: !prev[key] }))}
-                  style={{ width: 44, height: 24, borderRadius: 12, border: 'none', cursor: 'pointer', position: 'relative', transition: 'all 0.2s', background: notifPrefs[key] ? 'var(--primary)' : 'var(--surface-hover)' }}>
-                  <div style={{ width: 18, height: 18, borderRadius: '50%', background: '#fff', position: 'absolute', top: 3, transition: 'all 0.2s', left: notifPrefs[key] ? 24 : 3, boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
+                <button onClick={() => setNotification(key, !userSettings.notifications[key])}
+                  style={{ width: 44, height: 24, borderRadius: 12, border: 'none', cursor: 'pointer', position: 'relative', transition: 'all 0.2s', background: userSettings.notifications[key] ? 'var(--primary)' : 'var(--surface-hover)' }}>
+                  <div style={{ width: 18, height: 18, borderRadius: '50%', background: '#fff', position: 'absolute', top: 3, transition: 'all 0.2s', left: userSettings.notifications[key] ? 24 : 3, boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
                 </button>
               </div>
             ))}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10, paddingTop: 18 }}>
+              {settingsLoading && <span style={{ fontSize: 11, color: 'var(--text-lighter)', marginRight: 'auto' }}>Loading saved settings...</span>}
+              <button onClick={() => void saveNotifications()} disabled={savingNotifications || settingsLoading}
+                style={{ background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '8px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', opacity: savingNotifications || settingsLoading ? 0.6 : 1 }}>
+                {savingNotifications ? 'Saving...' : 'Save Preferences'}
+              </button>
+            </div>
           </div>
         </div>
       ) : (

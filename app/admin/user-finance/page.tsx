@@ -1,12 +1,5 @@
-'use client';
-
-import PageLayout from '@/components/shared/PageLayout';
-import UserManagementSection from '@/components/shared/UserManagementSection';
+import { redirect } from 'next/navigation';
 
 export default function ManageFinancePage() {
-  return (
-    <PageLayout role="admin">
-      <UserManagementSection target="finance" />
-    </PageLayout>
-  );
+  redirect('/admin/dashboard');
 }

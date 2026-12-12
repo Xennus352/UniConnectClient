@@ -24,8 +24,8 @@ export default function ThemeSwitcher({ bare = false }: ThemeSwitcherProps) {
   };
 
   const options = [
-    { value: 'ocean-light' as const, label: 'Cloudy Sky', desc: 'Soft blue daylight', Icon: Sun },
-    { value: 'ocean-dark' as const, label: 'Deep Ocean', desc: 'Ocean blue at night', Icon: Moon },
+    { value: 'ocean-light' as const, label: 'Liquid Glass Light', desc: 'Frosted translucent daylight glass', Icon: Sun },
+    { value: 'ocean-dark' as const, label: 'Liquid Glass Dark', desc: 'Deep refractive cinema glass', Icon: Moon },
   ];
 
   const content = (

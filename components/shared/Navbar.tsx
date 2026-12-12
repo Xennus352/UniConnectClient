@@ -5,8 +5,8 @@ import Link from 'next/link';
 import { Menu, Search, Bell, Settings } from 'lucide-react';
 import SearchModal from './SearchModal';
 import ThemeToggle from './ThemeToggle';
-import { useSupabase } from '@/utils/supabase/client';
-import { useNotifications } from '@/lib/supabase/hooks';
+import { LanguageToggle } from './LanguageProvider';
+import { useNotifications } from '@/lib/hooks';
 import { useSession } from './session';
 
 interface NavbarProps {
@@ -18,139 +18,93 @@ export default function Navbar({ onMenuToggle, basePath }: NavbarProps) {
   const [showSearch, setShowSearch] = useState(false);
 
   const { user: session } = useSession();
-  const supabase = useSupabase();
   const me = session?.email ?? '';
   const myRole = session?.role ?? '';
-  const { notifications } = useNotifications(supabase, me, myRole);
+  const { notifications } = useNotifications(me, myRole);
   const unreadCount = (notifications ?? []).filter((n) => !n.read).length;
 
-  const ghostButtonStyle = {
-    background: 'linear-gradient(135deg, var(--surface-soft), var(--surface-soft))',
-    border: '1.5px solid var(--surface-border)',
-    color: 'var(--primary)',
-  };
-
-  const iconBtnStyle = {
-    width: 38,
-    height: 38,
-    borderRadius: 10,
-    ...ghostButtonStyle,
-  };
-
   return (
-    <div
-      className="h-16 flex items-center justify-between px-4 lg:px-7"
-      style={{
-        background: 'var(--nav-bg)',
-        backdropFilter: 'blur(20px)',
-        borderBottom: '1px solid var(--surface-border)',
-      }}
-    >
-      <div className="flex items-center gap-3 flex-1">
-        <button
-          onClick={onMenuToggle}
-          className="btn btn-ghost btn-square lg:hidden"
-          style={{ color: 'var(--primary)' }}
-        >
-          <Menu size={20} />
-        </button>
-        <button
-          onClick={() => setShowSearch(true)}
-          className="flex items-center gap-2.5 px-4 py-[9px] rounded-xl w-full lg:w-[380px] transition-all duration-200 cursor-pointer border-none text-left"
-          style={{
-            background: 'linear-gradient(135deg, var(--surface-soft), var(--surface-soft))',
-            border: '1.5px solid var(--surface-border)',
-            color: 'var(--text-lighter)',
-            fontSize: 14,
-          }}
-          onMouseEnter={(e) => { e.currentTarget.style.borderColor = 'var(--primary)'; e.currentTarget.style.boxShadow = '0 0 0 4px rgba(40, 114, 161,0.15)'; }}
-          onMouseLeave={(e) => { e.currentTarget.style.borderColor = 'var(--surface-border)'; e.currentTarget.style.boxShadow = 'none'; }}
-        >
-          <Search size={15} />
-          <span className="font-medium">Search people, posts...</span>
-        </button>
-      </div>
+    <div className="shrink-0 sticky top-0 z-30 px-3 pt-2.5 lg:px-6 lg:pt-3">
+      <header
+        className="liquid-glass-elevated h-14 sm:h-15 rounded-[20px] flex items-center justify-between gap-2 sm:gap-3 px-2.5 sm:px-5"
+        style={{ background: 'var(--nav-bg)' }}
+      >
+        <div className="flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-0">
+          <button
+            onClick={onMenuToggle}
+            className="btn btn-ghost btn-circle w-9 h-9 min-h-0 shrink-0 lg:hidden"
+            aria-label="Open navigation menu"
+            style={{ color: 'var(--text)' }}
+          >
+            <Menu size={19} strokeWidth={1.8} />
+          </button>
 
-      <SearchModal open={showSearch} onClose={() => setShowSearch(false)} />
-      <div className="flex items-center gap-3">
-        <Link
-          href={`${basePath}/notifications`}
-          className="relative flex items-center justify-center transition-all duration-200"
-          style={iconBtnStyle}
-          onMouseEnter={(e) => {
-            const el = e.currentTarget;
-            el.style.background = 'linear-gradient(135deg, var(--primary), var(--primary-dark))';
-            el.style.color = 'white';
-            el.style.borderColor = 'var(--primary)';
-            el.style.transform = 'translateY(-1px)';
-            el.style.boxShadow = '0 4px 12px rgba(40, 114, 161,0.3)';
-          }}
-          onMouseLeave={(e) => {
-            const el = e.currentTarget;
-            el.style.background = 'linear-gradient(135deg, var(--surface-soft), var(--surface-soft))';
-            el.style.color = 'var(--primary)';
-            el.style.borderColor = 'var(--surface-border)';
-            el.style.transform = 'translateY(0)';
-            el.style.boxShadow = 'none';
-          }}
-        >
-          <Bell size={20} className={unreadCount > 0 ? 'bell-shake' : undefined} />
-          {unreadCount > 0 && (
-            <span
-              style={{
-                position: 'absolute',
-                top: 2,
-                right: 2,
-                minWidth: 17,
-                height: 17,
-                padding: '0 4px',
-                borderRadius: 9,
-                backgroundColor: '#ef4444',
-                color: '#fff',
-                fontSize: 10,
-                fontWeight: 700,
-                lineHeight: 1,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                border: '2px solid var(--modal-bg)',
-                boxSizing: 'border-box',
-              }}
-            >
-              {unreadCount > 99 ? '99+' : unreadCount}
-            </span>
-          )}
-        </Link>
-        <Link
-          href={`${basePath}/settings`}
-          className="flex items-center justify-center transition-all duration-200"
-          style={iconBtnStyle}
-          onMouseEnter={(e) => {
-            const el = e.currentTarget;
-            el.style.background = 'linear-gradient(135deg, var(--primary), var(--primary-dark))';
-            el.style.color = 'white';
-            el.style.borderColor = 'var(--primary)';
-            el.style.transform = 'translateY(-1px)';
-            el.style.boxShadow = '0 4px 12px rgba(40, 114, 161,0.3)';
-          }}
-          onMouseLeave={(e) => {
-            const el = e.currentTarget;
-            el.style.background = 'linear-gradient(135deg, var(--surface-soft), var(--surface-soft))';
-            el.style.color = 'var(--primary)';
-            el.style.borderColor = 'var(--surface-border)';
-            el.style.transform = 'translateY(0)';
-            el.style.boxShadow = 'none';
-          }}
-        >
-          <Settings size={20} />
-        </Link>
-        <div
-          className="flex items-center justify-center"
-          style={iconBtnStyle}
-        >
-          <ThemeToggle />
+          <button
+            onClick={() => setShowSearch(true)}
+            className="flex items-center gap-2 px-3 sm:px-4 h-9 sm:h-10 rounded-full flex-1 min-w-0 max-w-[380px] overflow-hidden transition-all duration-150 cursor-pointer text-left hover:border-primary/50"
+            style={{
+              background: 'var(--surface-soft)',
+              border: '1px solid var(--glass-border)',
+              color: 'var(--text-light)',
+              fontSize: 13.5,
+            }}
+          >
+            <Search size={15} strokeWidth={1.8} className="shrink-0 opacity-75" />
+            <span className="truncate font-normal sm:hidden">Search...</span>
+            <span className="truncate font-normal hidden sm:inline">Search people, posts, courses...</span>
+          </button>
         </div>
-      </div>
+
+        <SearchModal open={showSearch} onClose={() => setShowSearch(false)} />
+
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <Link
+            href={`${basePath}/notifications`}
+            aria-label="Notifications"
+            className="relative flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-150 hover:-translate-y-0.5 shrink-0"
+            style={{
+              border: '1px solid var(--glass-border)',
+              color: 'var(--text)',
+              background: 'var(--surface-soft)',
+            }}
+          >
+            <Bell size={16} strokeWidth={1.8} className={unreadCount > 0 ? 'bell-shake' : undefined} />
+            {unreadCount > 0 && (
+              <span
+                className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-error text-error-content text-[10px] font-bold flex items-center justify-center leading-none"
+                style={{ border: '2px solid var(--surface-solid)' }}
+              >
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
+            )}
+          </Link>
+
+          <Link
+            href={`${basePath}/settings`}
+            aria-label="Settings"
+            className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-150 hover:-translate-y-0.5 shrink-0"
+            style={{
+              border: '1px solid var(--glass-border)',
+              color: 'var(--text)',
+              background: 'var(--surface-soft)',
+            }}
+          >
+            <Settings size={16} strokeWidth={1.8} />
+          </Link>
+
+          <LanguageToggle />
+
+          <div
+            className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-150 hover:-translate-y-0.5 shrink-0"
+            style={{
+              border: '1px solid var(--glass-border)',
+              background: 'var(--surface-soft)',
+            }}
+          >
+            <ThemeToggle />
+          </div>
+        </div>
+      </header>
     </div>
   );
 }

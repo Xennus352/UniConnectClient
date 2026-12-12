@@ -4,9 +4,8 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import Link from 'next/link';
 import { Heart, MessageCircle, Share2, CircleCheck, Send, Pencil, Trash2, X, Check, Reply, ImageOff, VideoOff } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
-import { usePostImageDownload } from '@/lib/supabase/usePostImage';
-import { usePostVideoDownload } from '@/lib/supabase/usePostVideo';
+import { usePostImageDownload } from '@/lib/usePostImage';
+import { usePostVideoDownload } from '@/lib/usePostVideo';
 import PostImageDownload from './PostImageDownload';
 import ImageLightbox from './ImageLightbox';
 import LikersModal from './LikersModal';
@@ -14,12 +13,13 @@ import { useSession } from './session';
 import { toast } from 'sonner';
 import ShareModal from './ShareModal';
 import PostTag from './PostTag';
-import { usePostLikes, useComments, usePostShares } from '@/lib/supabase/hooks';
+import RichTextContent from './RichTextContent';
+import RichTextEditModal from './RichTextEditModal';
+import { usePostLikes, useComments, usePostShares } from '@/lib/hooks';
 import type { UniversityPerson } from './useUniversityPeople';
-import type { Database } from '@/utils/supabase/types';
+import type { Post, PostComment } from '@/lib/types';
 
-type Post = Database['public']['Tables']['posts']['Row'];
-type Comment = Database['public']['Tables']['post_comments']['Row'];
+type Comment = PostComment;
 
 interface FeedPostProps {
   post: Post;
@@ -108,15 +108,14 @@ function PostVideo({ videoUrl }: { videoUrl: string }) {
 
 export default function FeedPost({ post }: FeedPostProps) {
   const { user: session } = useSession();
-  const supabase = useSupabase();
   const me = session?.email ?? '';
   const myName = session?.name ?? me;
   const meInitials = session?.initials ?? 'U';
   const isOwner = post.author_email?.toLowerCase() === me.toLowerCase();
 
-  const { liked, likes } = usePostLikes(supabase, post.id, me);
-  const { comments, loadingMore, hasMore, loadMore } = useComments(supabase, post.id);
-  const { shares } = usePostShares(supabase, post.id);
+  const { liked, likes } = usePostLikes(post.id, me);
+  const { comments, loadingMore, hasMore, loadMore } = useComments(post.id);
+  const { shares } = usePostShares(post.id);
 
   const [showLikers, setShowLikers] = useState(false);
 
@@ -127,14 +126,51 @@ export default function FeedPost({ post }: FeedPostProps) {
   const [showShareModal, setShowShareModal] = useState(false);
   const [shareMsg, setShareMsg] = useState('');
   const [editing, setEditing] = useState(false);
-  const [editText, setEditText] = useState('');
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [markingFound, setMarkingFound] = useState(false);
+  const [optimisticItemStatus, setOptimisticItemStatus] = useState<'lost' | 'found' | null>(null);
   const commentInputRef = useRef<HTMLTextAreaElement>(null);
   const submittingRef = useRef(false);
   const [likePulse, setLikePulse] = useState(0);
 
   const isMine = post.author_email === me;
   const isEdited = (post.updated_at ?? 0) > (post.created_at ?? 0);
+
+  const isLostFoundPost =
+    post.item_status === 'lost' ||
+    post.item_status === 'found' ||
+    (Array.isArray(post.tags) &&
+      (post.tags as { label?: string }[]).some(
+        (t) => (t.label ?? '').replace(/^#/, '').trim().toLowerCase() === 'lost & found'
+      ));
+
+  const effectiveItemStatus: 'lost' | 'found' | null = isLostFoundPost
+    ? optimisticItemStatus ?? (post.item_status === 'found' ? 'found' : 'lost')
+    : null;
+
+  const markItemFound = useCallback(async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (markingFound || effectiveItemStatus === 'found') return;
+    setMarkingFound(true);
+    setOptimisticItemStatus('found');
+    try {
+      const res = await fetch(`/api/posts/${post.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item_status: 'found' }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({ message: 'Could not update status' }));
+        throw new Error(data.message);
+      }
+      toast.success('Marked as Found! All campus users have been notified.');
+    } catch (err) {
+      setOptimisticItemStatus(null);
+      toast.error(err instanceof Error ? err.message : 'Could not mark item as found');
+    } finally {
+      setMarkingFound(false);
+    }
+  }, [markingFound, effectiveItemStatus, post.id]);
 
   const isLiked = optimisticLiked ?? liked;
   const likesCount = optimisticLikes ?? likes;
@@ -226,8 +262,8 @@ export default function FeedPost({ post }: FeedPostProps) {
     }
   }, [me, post.id]);
 
-  const saveEdit = useCallback(async () => {
-    const content = editText.trim();
+  const saveEdit = useCallback(async (nextContent: string) => {
+    const content = nextContent.trim();
     if (!content) return;
     if (content === post.content) {
       setEditing(false);
@@ -245,7 +281,7 @@ export default function FeedPost({ post }: FeedPostProps) {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not update post');
     }
-  }, [editText, post.id]);
+  }, [post.id, post.content]);
 
   const deletePost = useCallback(async () => {
     try {
@@ -284,7 +320,7 @@ export default function FeedPost({ post }: FeedPostProps) {
   }, []);
 
   return (
-    <div className="flex gap-[14px] px-[22px] py-[18px] cursor-pointer transition-all hover:[background:linear-gradient(90deg,var(--surface-soft),transparent)]">
+    <div className="flex gap-[14px] px-[22px] py-[18px] cursor-pointer transition-all row-gradient-hover">
       <Link
         href={`/people/${encodeURIComponent(post.author_email)}`}
         className="w-[42px] h-[42px] rounded-full bg-gradient-to-br from-primary to-secondary flex items-center justify-center text-white font-bold shrink-0 no-underline"
@@ -312,7 +348,11 @@ export default function FeedPost({ post }: FeedPostProps) {
           {isMine && (
             <div className="ml-auto flex items-center gap-1">
               <button
-                onClick={() => { setEditText(post.content); setEditing(true); setConfirmingDelete(false); }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditing(true);
+                  setConfirmingDelete(false);
+                }}
                 title="Edit post"
                 className="cursor-pointer border-none"
                 style={{ padding: 4, borderRadius: 'var(--radius-sm)', color: 'var(--text-light)', background: 'transparent' }}
@@ -322,7 +362,11 @@ export default function FeedPost({ post }: FeedPostProps) {
                 <Pencil size={13} />
               </button>
               <button
-                onClick={() => { setConfirmingDelete(true); setEditing(false); }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmingDelete(true);
+                  setEditing(false);
+                }}
                 title="Delete post"
                 className="cursor-pointer border-none"
                 style={{ padding: 4, borderRadius: 'var(--radius-sm)', color: 'var(--text-light)', background: 'transparent' }}
@@ -334,51 +378,66 @@ export default function FeedPost({ post }: FeedPostProps) {
             </div>
           )}
         </div>
-        {editing ? (
-          <div className="mt-3">
-            <textarea
-              value={editText}
-              onChange={(e) => setEditText(e.target.value)}
-              rows={3}
-              className="w-full outline-none p-3"
-              style={{ background: 'var(--divider)', borderRadius: 'var(--radius-md)', fontSize: 14, color: 'var(--text)', lineHeight: 1.6, fontFamily: 'inherit', resize: 'vertical' }}
-            />
-            <div className="flex items-center gap-2 mt-2">
-              <button
-                onClick={saveEdit}
-                disabled={!editText.trim()}
-                className="flex items-center gap-1.5 px-3 py-1.5 font-semibold border-none disabled:opacity-40 cursor-pointer"
-                style={{ borderRadius: 'var(--radius-sm)', background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', fontSize: 12 }}
-              >
-                <Check size={13} /> Save
-              </button>
-              <button
-                onClick={() => setEditing(false)}
-                className="flex items-center gap-1.5 px-3 py-1.5 font-semibold border-none cursor-pointer"
-                style={{ borderRadius: 'var(--radius-sm)', background: 'var(--divider)', color: 'var(--text-light)', fontSize: 12 }}
-              >
-                <X size={13} /> Cancel
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div style={{ fontSize: 14, color: 'var(--text)', marginTop: 5, lineHeight: 1.6 }}>{post.content}</div>
-        )}
+        <RichTextContent content={post.content} maxChars={100} />
+        <RichTextEditModal
+          open={editing}
+          title={
+            Array.isArray(post.tags) &&
+            (post.tags as { label?: string }[]).some(
+              (t) => (t.label ?? '').replace(/^#/, '').trim().toLowerCase() === 'announcement'
+            )
+              ? 'Edit Official Announcement'
+              : 'Edit Campus Post'
+          }
+          initialContent={post.content}
+          onClose={() => setEditing(false)}
+          onSave={saveEdit}
+        />
         {confirmingDelete && (
-          <div className="mt-3 flex items-center gap-2" style={{ padding: '10px 14px', borderRadius: 'var(--radius-md)', background: 'rgba(248,113,113,0.1)', border: '1px solid rgba(248,113,113,0.25)' }}>
-            <span style={{ fontSize: 12.5, color: 'var(--error)', fontWeight: 600 }}>Delete this post? This cannot be undone.</span>
+          <div
+            className="mt-3 flex flex-wrap items-center gap-2"
+            style={{
+              padding: '10px 14px',
+              borderRadius: 'var(--radius-md)',
+              background: 'rgba(239, 68, 68, 0.1)',
+              border: '1px solid rgba(239, 68, 68, 0.28)',
+            }}
+          >
+            <span style={{ fontSize: 12.5, color: 'var(--error)', fontWeight: 600 }}>
+              Delete this post? This cannot be undone.
+            </span>
             <div className="ml-auto flex items-center gap-2">
               <button
-                onClick={deletePost}
-                className="px-3 py-1 font-semibold border-none cursor-pointer"
-                style={{ borderRadius: 'var(--radius-sm)', background: 'linear-gradient(var(--error), var(--error-dark))', color: '#fff', fontSize: 12 }}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void deletePost();
+                }}
+                className="px-3.5 py-1.5 font-semibold border-none cursor-pointer transition-all hover:opacity-90"
+                style={{
+                  borderRadius: '999px',
+                  background: 'linear-gradient(135deg, #ef4444, #b91c1c)',
+                  color: '#ffffff',
+                  fontSize: 12,
+                  boxShadow: '0 3px 10px rgba(220, 38, 38, 0.28)',
+                }}
               >
                 Yes, delete
               </button>
               <button
-                onClick={() => setConfirmingDelete(false)}
-                className="px-3 py-1 font-semibold border-none cursor-pointer"
-                style={{ borderRadius: 'var(--radius-sm)', background: 'var(--divider)', color: 'var(--text-light)', fontSize: 12 }}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmingDelete(false);
+                }}
+                className="px-3.5 py-1.5 font-semibold border-none cursor-pointer transition-all"
+                style={{
+                  borderRadius: '999px',
+                  background: 'var(--surface-soft)',
+                  border: '1px solid var(--glass-border)',
+                  color: 'var(--text)',
+                  fontSize: 12,
+                }}
               >
                 Cancel
               </button>
@@ -397,27 +456,50 @@ export default function FeedPost({ post }: FeedPostProps) {
         ) : (
           <PostImage postId={post.id} />
         )}
-        <div className="flex gap-[6px] mt-[10px] flex-wrap">
-          {(post.item_status === 'lost' || post.item_status === 'found') && (
+        <div className="flex items-center gap-2 mt-3 flex-wrap">
+          {effectiveItemStatus && (
             <span
-              className="inline-flex items-center gap-1 rounded-full px-2 py-[2px] text-[11px] font-bold"
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold tracking-wide"
               style={{
-                background: post.item_status === 'lost' ? 'var(--tag-lost-bg)' : 'var(--tag-event-bg)',
-                color: post.item_status === 'lost' ? 'var(--tag-lost-text)' : 'var(--tag-event-text)',
-                border: `1px solid ${post.item_status === 'lost' ? 'var(--tag-lost-border)' : 'var(--tag-event-border)'}`,
+                background:
+                  effectiveItemStatus === 'lost'
+                    ? 'rgba(239, 68, 68, 0.14)'
+                    : 'rgba(16, 185, 129, 0.16)',
+                color: effectiveItemStatus === 'lost' ? '#dc2626' : '#059669',
+                border:
+                  effectiveItemStatus === 'lost'
+                    ? '1.5px solid rgba(239, 68, 68, 0.42)'
+                    : '1.5px solid rgba(16, 185, 129, 0.48)',
                 whiteSpace: 'nowrap',
               }}
             >
-              {post.item_status === 'lost' ? '🔍 Lost' : '✓ Found'}
+              {effectiveItemStatus === 'lost' ? '🔍 LOST' : '✓ FOUND'}
             </span>
+          )}
+          {isLostFoundPost && isOwner && effectiveItemStatus === 'lost' && (
+            <button
+              type="button"
+              onClick={markItemFound}
+              disabled={markingFound}
+              className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-bold cursor-pointer border-none transition-all hover:opacity-90 disabled:opacity-50"
+              style={{
+                background: 'linear-gradient(135deg, #10b981, #059669)',
+                color: '#ffffff',
+                boxShadow: '0 3px 10px rgba(16, 185, 129, 0.3)',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <Check size={13} />
+              {markingFound ? 'Updating...' : 'Mark as Found'}
+            </button>
           )}
           {post.item_location && (
             <span
-              className="inline-flex items-center gap-1 rounded-full px-2 py-[2px] text-[11px] font-bold"
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
               style={{
-                background: 'rgba(40, 114, 161, 0.12)',
-                color: '#1c4f73',
-                border: '1px solid rgba(40, 114, 161, 0.4)',
+                background: 'var(--tag-announcement-bg)',
+                color: 'var(--tag-announcement-text)',
+                border: '1px solid var(--tag-announcement-border)',
                 whiteSpace: 'nowrap',
               }}
             >

@@ -4,9 +4,10 @@ import { getSessionIdentity } from '@/lib/auth';
 import { collection, COL, newId } from '@/lib/mongo';
 import { unauth, badRequest, notFound } from '@/lib/route-helpers';
 import { currentHod, requireHodOrAdmin } from '@/lib/curriculum';
+import { generateCryptoSeed } from '@/lib/generation/seed';
 import {
   generationToDto,
-  loadStaffNos,
+  loadGenerationInitiatorInfos,
   type GenerationRow,
 } from '@/lib/timetable';
 import type { GenerationSessionResponse } from '@/components/shared/api';
@@ -14,6 +15,7 @@ import type { GenerationSessionResponse } from '@/components/shared/api';
 interface TermRow {
   _id: string;
   academicYear?: number | string | null;
+  examTypeId?: string | null;
 }
 
 /**
@@ -35,17 +37,27 @@ export async function GET(request: Request) {
 
   const rows = await collection<GenerationRow>(COL.generationSessions)
     .find(filter)
-    .sort({ createdAt: -1 })
+    .sort({ updatedAt: -1, createdAt: -1 })
     .toArray();
 
-  const [staffNos, terms] = await Promise.all([
-    loadStaffNos(rows.map((r) => r.generatedByStaffId)),
+  // Sort by latest activity timestamp (updatedAt -> finishedAt -> createdAt) so
+  // regenerated/updated sessions always rise to the top without altering createdAt.
+  const activityTime = (r: GenerationRow): number => {
+    const raw = r.updatedAt ?? r.finishedAt ?? r.createdAt;
+    if (!raw) return 0;
+    const ms = new Date(raw).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  rows.sort((a, b) => activityTime(b) - activityTime(a));
+
+  const [initiators, terms] = await Promise.all([
+    loadGenerationInitiatorInfos(rows),
     collection<TermRow>(COL.academicTerms).find({}).toArray(),
   ]);
   const termMap = new Map(terms.map((t) => [t._id, t]));
 
   const out: GenerationSessionResponse[] = rows.map((row) =>
-    generationToDto(row, staffNos.get(row.generatedByStaffId) ?? '', termMap)
+    generationToDto(row, initiators.get(row.generatedByStaffId ?? '') ?? { staffNo: null, staffName: null }, termMap)
   );
   return NextResponse.json(out);
 }
@@ -65,17 +77,23 @@ export async function POST(request: Request) {
   const guard = await requireHodOrAdmin(identity);
   if (!guard.ok) return NextResponse.json({ message: guard.message }, { status: 403 });
 
-  // The generator is the current HOD; for an admin we fall back to their staff
-  // record (the old service always had a HOD staff here).
-  const generatorId = guard.staff?._id ?? '';
-  const staffNos = await loadStaffNos([generatorId]);
+  // The generator is the current HOD's staff profile id; for an admin it is the
+  // admin's own user id (never an empty string or a fabricated staff id).
+  const generatorId = guard.staff?._id ?? identity.userId;
+  const generatedByRole = guard.staff ? 'hod' : 'admin';
+  const initiatorInfo: { staffNo: string | null; staffName: string | null } =
+    guard.staff
+      ? { staffNo: guard.staff.staffNo, staffName: guard.staff.staffName }
+      : { staffNo: null, staffName: identity.name || identity.userId };
 
   const now = new Date();
   const doc: GenerationRow = {
     _id: newId(),
     termId,
     generatedByStaffId: generatorId,
+    generatedByRole,
     status: 'PENDING',
+    randomSeed: generateCryptoSeed(),
     startedAt: null,
     publishedAt: null,
     finishedAt: null,
@@ -84,7 +102,7 @@ export async function POST(request: Request) {
   };
   await collection<GenerationRow>(COL.generationSessions).insertOne(doc);
   return NextResponse.json<GenerationSessionResponse>(
-    generationToDto(doc, staffNos.get(generatorId) ?? '', new Map([[term._id, term]])),
+    generationToDto(doc, initiatorInfo, new Map([[term._id, term]])),
     { status: 201 }
   );
 }

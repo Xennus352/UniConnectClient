@@ -1,12 +1,5 @@
-'use client';
-
-import PageLayout from '@/components/shared/PageLayout';
-import { FinanceSection } from '@/components/admin/sections';
+import { redirect } from 'next/navigation';
 
 export default function FinancePage() {
-  return (
-    <PageLayout role="admin">
-      <FinanceSection />
-    </PageLayout>
-  );
+  redirect('/admin/dashboard');
 }

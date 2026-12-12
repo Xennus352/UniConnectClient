@@ -1,9 +1,7 @@
 'use client';
 
 import { X, CalendarCheck, MapPin, Users, User } from 'lucide-react';
-import type { Database } from '@/utils/supabase/types';
-
-type EventRow = Database['public']['Tables']['events']['Row'];
+import type { EventRow } from '@/lib/types';
 
 const CATEGORY_STYLE: Record<string, { bg: string; color: string }> = {
   Sports: { bg: 'rgba(52,211,153,0.15)', color: '#16a34a' },

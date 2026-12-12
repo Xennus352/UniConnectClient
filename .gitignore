@@ -39,3 +39,13 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# local upload storage
+/uploads/
+
+# local database export archive
+/docker_uniconnect_clone_data/
+
+# android build artifacts
+/android-app/app/build/
+/android-app/.gradle/

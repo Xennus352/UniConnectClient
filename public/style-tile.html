@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UniConnect — Style Tile (Fluid Liquid Glass)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+      background:
+        radial-gradient(ellipse 68% 58% at 10% 8%, rgba(56, 189, 248, 0.28) 0%, transparent 62%),
+        radial-gradient(ellipse 56% 52% at 92% 14%, rgba(99, 102, 241, 0.18) 0%, transparent 58%),
+        radial-gradient(ellipse 60% 50% at 72% 88%, rgba(234, 179, 8, 0.14) 0%, transparent 60%),
+        linear-gradient(160deg, #eaf2fb 0%, #f4f7fc 48%, #e9f0f9 100%);
+      background-attachment: fixed;
+      color: #0f172a;
+      -webkit-font-smoothing: antialiased;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 48px 24px 80px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 20px; padding: 20px 26px; border-radius: 24px;
+      background: rgba(255, 255, 255, 0.65);
+      backdrop-filter: saturate(190%) blur(24px);
+      border: 1px solid rgba(255, 255, 255, 0.8);
+      box-shadow: 0 8px 32px rgba(15, 36, 72, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand img { width: 46px; height: 46px; object-fit: contain; }
+    .brand-name { font-size: 21px; font-weight: 700; letter-spacing: -0.03em; }
+    .brand-sub { font-size: 11px; color: #475569; text-transform: uppercase; letter-spacing: 0.07em; }
+    .tag {
+      font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em;
+      padding: 7px 15px; border-radius: 9999px; background: #0066cc; color: #fff;
+      box-shadow: 0 4px 16px rgba(0, 102, 204, 0.28), inset 0 1px 0 rgba(255,255,255,0.4);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 22px; margin-top: 28px; }
+    .panel {
+      background: rgba(255, 255, 255, 0.64);
+      backdrop-filter: saturate(190%) blur(24px);
+      border: 1px solid rgba(255, 255, 255, 0.78);
+      box-shadow: 0 8px 32px rgba(15, 36, 72, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      border-radius: 22px; padding: 26px;
+    }
+    .panel-dark {
+      background: linear-gradient(155deg, rgba(3, 7, 18, 0.92), rgba(10, 27, 56, 0.9));
+      color: #f1f5f9;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    }
+    .kicker {
+      font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
+      color: #0066cc; margin-bottom: 14px;
+    }
+    .panel-dark .kicker { color: #38bdf8; }
+    .swatches { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .swatch { border-radius: 14px; overflow: hidden; border: 1px solid rgba(15, 23, 42, 0.08); }
+    .swatch-fill { height: 52px; }
+    .swatch-meta { padding: 8px 10px; font-size: 11px; background: rgba(255,255,255,0.85); color: #0f172a; }
+    .swatch-meta strong { display: block; font-weight: 600; }
+    .swatch-meta span { color: #64748b; font-family: ui-monospace, monospace; font-size: 10px; }
+    .type-hero { font-size: 38px; font-weight: 700; line-height: 1.06; letter-spacing: -0.035em; margin-bottom: 10px; }
+    .type-h2 { font-size: 22px; font-weight: 600; line-height: 1.18; letter-spacing: -0.025em; margin-bottom: 10px; }
+    .type-body { font-size: 14px; color: #475569; line-height: 1.55; margin-bottom: 12px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+    .btn-pill {
+      display: inline-flex; align-items: center; gap: 8px; padding: 10px 22px; border-radius: 9999px;
+      font-size: 13.5px; font-weight: 500; text-decoration: none; border: 1px solid transparent; cursor: pointer;
+    }
+    .btn-primary { background: #0066cc; color: #fff; box-shadow: 0 4px 16px rgba(0,102,204,0.3), inset 0 1px 0 rgba(255,255,255,0.35); }
+    .btn-glass { background: rgba(255,255,255,0.72); color: #0f172a; border-color: rgba(255,255,255,0.85); }
+    .btn-dark-primary { background: #38bdf8; color: #04111f; font-weight: 600; }
+    .btn-dark-outline { background: rgba(255,255,255,0.08); color: #f8fafc; border-color: rgba(255,255,255,0.18); }
+    .sample-card {
+      margin-top: 16px; padding: 18px; border-radius: 16px;
+      background: rgba(255, 255, 255, 0.55); border: 1px solid rgba(255, 255, 255, 0.8);
+    }
+    .sample-card-dark {
+      margin-top: 16px; padding: 18px; border-radius: 16px;
+      background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(16px);
+    }
+    .stat-val { font-size: 30px; font-weight: 700; letter-spacing: -0.03em; }
+    .stat-label { font-size: 12px; color: #475569; margin-top: 2px; }
+    .panel-dark .stat-label { color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <img src="/icon.png" alt="University of Computer Studies (Taungoo) Official Crest" />
+        <div>
+          <div class="brand-name">UniConnect</div>
+          <div class="brand-sub">University of Computer Studies (Taungoo) · Fluid Liquid Glass</div>
+        </div>
+      </div>
+      <span class="tag">Liquid Glass Design System</span>
+    </header>
+
+    <div class="grid">
+      <section class="panel">
+        <div class="kicker">01 · Refractive Palette</div>
+        <div class="swatches">
+          <div class="swatch"><div class="swatch-fill" style="background:#030712"></div><div class="swatch-meta"><strong>Abyss Glass</strong><span>#030712</span></div></div>
+          <div class="swatch"><div class="swatch-fill" style="background:#eaf2fb"></div><div class="swatch-meta"><strong>Mist Mesh</strong><span>#eaf2fb</span></div></div>
+          <div class="swatch"><div class="swatch-fill" style="background:rgba(255,255,255,0.7)"></div><div class="swatch-meta"><strong>Frosted Pane</strong><span>rgba(255,255,255,.68)</span></div></div>
+          <div class="swatch"><div class="swatch-fill" style="background:#0066cc"></div><div class="swatch-meta"><strong>Action Blue</strong><span>#0066cc</span></div></div>
+          <div class="swatch"><div class="swatch-fill" style="background:#38bdf8"></div><div class="swatch-meta"><strong>Liquid Cyan</strong><span>#38bdf8</span></div></div>
+          <div class="swatch"><div class="swatch-fill" style="background:#eab308"></div><div class="swatch-meta"><strong>UCST Gold</strong><span>#eab308</span></div></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="kicker">02 · Typography &amp; Glass Hierarchy</div>
+        <div class="type-hero">Fluid clarity.</div>
+        <div class="type-h2">Unified University OS</div>
+        <p class="type-body">
+          Specular top-edge highlights, translucent 24px frosted panes over organic ambient light meshes, and crisp Inter / SF Pro display typography across all 4 role portals.
+        </p>
+      </section>
+
+      <section class="panel">
+        <div class="kicker">03 · Studio Light Liquid Glass</div>
+        <div class="btn-row">
+          <a class="btn-pill btn-primary" href="/">Sign In to Portal</a>
+          <a class="btn-pill btn-glass" href="/admin">Workspace</a>
+        </div>
+        <div class="sample-card">
+          <div class="kicker" style="margin-bottom:4px">RBAC Portals</div>
+          <div class="stat-val">7 Roles</div>
+          <div class="stat-label">Students · Lecturers · HOD · Student Affairs · Finance · Rector · Admin</div>
+        </div>
+      </section>
+
+      <section class="panel panel-dark">
+        <div class="kicker">04 · Cinema Dark Liquid Glass</div>
+        <p style="font-size:13.5px; color:#94a3b8; line-height:1.55;">
+          Volumetric royal-blue and cyan refractive light shafts, floating 3D-feel glass modules, and crisp high-contrast dark surfaces for zero eye strain.
+        </p>
+        <div class="btn-row">
+          <a class="btn-pill btn-dark-primary" href="/">Enter Portal</a>
+          <a class="btn-pill btn-dark-outline" href="/">Explore Story</a>
+        </div>
+        <div class="sample-card-dark">
+          <div class="kicker" style="margin-bottom:4px">Cinematic Stage</div>
+          <div class="stat-val">5 Beats</div>
+          <div class="stat-label">Desktop landscape + dedicated 9:16 mobile portrait</div>
+        </div>
+      </section>
+    </div>
+  </div>
+</body>
+</html>

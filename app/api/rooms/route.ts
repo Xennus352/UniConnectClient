@@ -10,7 +10,7 @@ import type { RoomRecord } from '@/components/shared/api';
  * RoomRecord[] — readable by any authenticated role (the timetable grids resolve
  * room labels for students too).
  *
- * Optional filters: `?building=MAIN|NEW`, `?roomType=CLASS|LAB`,
+ * Optional filters: `?building=MAIN|NEW`, `?roomType=CLASS|LAB|THEATRE`,
  * `?isActive=true|false` (default: active rooms only).
  */
 export async function GET(request: Request) {

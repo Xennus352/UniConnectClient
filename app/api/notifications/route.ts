@@ -1,51 +1,41 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServerSupabase } from '@/utils/supabase/server';
-import { getSessionIdentity } from '@/utils/supabase/auth';
+import { getSessionIdentity } from '@/lib/auth';
+import { collection, COL } from '@/lib/mongo';
+import { unauth } from '@/lib/route-helpers';
+import { emitToUser } from '@/lib/realtime/emit';
+import { RT } from '@/lib/realtime/events';
+import type { Notification } from '@/lib/types';
+
+/** Notifications addressed to me personally, or to my role (email-less). */
+function mineFilter(email: string, role: string) {
+  return {
+    $or: [{ recipient_email: email }, { recipient_email: null, recipient_role: role }],
+  };
+}
 
 export async function GET() {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
+  if (!identity) return unauth();
 
-  const mine = await supabase
-    .from('notifications')
-    .select('*')
-    .eq('recipient_email', identity.email)
-    .order('created_at', { ascending: false })
-    .limit(50);
+  const rows = await collection<Notification>(COL.notifications)
+    .find(mineFilter(identity.email, identity.role))
+    .sort({ created_at: -1 })
+    .limit(100)
+    .toArray();
 
-  let roleNotifications: { data: any[] | null; error: null | { message: string } } = { data: [], error: null };
-  if (identity.role === 'admin') {
-    roleNotifications = await supabase
-      .from('notifications')
-      .select('*')
-      .eq('recipient_role', 'admin')
-      .is('recipient_email', null)
-      .order('created_at', { ascending: false })
-      .limit(50);
-  }
-
-  if (mine.error) return NextResponse.json({ message: mine.error.message }, { status: 500 });
-  const merged = [...(mine.data ?? []), ...(roleNotifications.data ?? [])].sort((a, b) => b.created_at - a.created_at);
-  return NextResponse.json(merged);
+  return NextResponse.json(rows);
 }
 
-export async function PATCH(request: Request) {
+export async function PATCH() {
   const identity = await getSessionIdentity();
-  if (!identity) return NextResponse.json({ message: 'Not authenticated' }, { status: 401 });
-  const supabase = createServerSupabase() as unknown as SupabaseClient;
-  await supabase
-    .from('notifications')
-    .update({ read: true })
-    .eq('recipient_email', identity.email);
-  if (identity.role === 'admin') {
-    await supabase
-      .from('notifications')
-      .update({ read: true })
-      .eq('recipient_role', 'admin')
-      .is('recipient_email', null);
-  }
+  if (!identity) return unauth();
+
+  await collection<Notification>(COL.notifications).updateMany(mineFilter(identity.email, identity.role), {
+    $set: { read: true },
+  });
+
+  // Other open tabs of the same user drop their unread badges too.
+  emitToUser(identity.email, RT.notificationsAllRead, { role: identity.role });
   return NextResponse.json({ ok: true });
 }

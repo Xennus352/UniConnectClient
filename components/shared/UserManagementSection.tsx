@@ -2,15 +2,20 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  GraduationCap, Presentation, ShieldCheck, UserCog, Coins, Landmark, Plus, Search, Power, Mail, Pencil, Trash2, Upload, CheckSquare, CircleCheck,
+  GraduationCap, Presentation, ShieldCheck, UserCog, Coins, Landmark, Plus, Search, Power, Mail, Pencil, Trash2, Upload, Download, FileSpreadsheet, CheckSquare, CircleCheck, X, EllipsisVertical,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   apiFetch, updateUser, deleteUser, bulkDeleteUsers, importUsersExcel,
   type UserRecord, type StudentRecord, type StaffRecord, type MajorRecord, type OrganizationalUnitRecord,
   type SemesterRecord, type SectionRecord, type AcademicTermRecord, type ImportResult,
+  type StudentGender,
 } from './api';
 import { useUniversityData } from './useUniversityData';
+import { semestersOfTermIn, termLabel } from './terms';
+import { useSession } from './session';
+import { useLanguage } from './LanguageProvider';
+import { downloadUserSampleExcel, getUserSampleSpec } from './userExcelTemplate';
 
 export type UserTarget = 'students' | 'lecturers' | 'student-affairs' | 'finance' | 'administrative-officers' | 'admins';
 
@@ -112,10 +117,16 @@ interface Row {
   positions: string[];
   semester: number | null;
   section: string | null;
+  gender: StudentGender | null;
   lastLogin: string | null;
   roleName: string;
   isActive: boolean;
 }
+
+/** The clickable count cards of the student page. */
+type StudentCountFilter =
+  | { kind: 'major'; value: string }
+  | { kind: 'gender'; value: StudentGender };
 
 interface EditFields {
   email: string;
@@ -133,9 +144,13 @@ interface EditFields {
   address: string;
   joinedAt: string;
   positions: string[];
+  gender: StudentGender | null;
 }
 
 export default function UserManagementSection({ target }: { target: UserTarget }) {
+  const { user: session } = useSession();
+  const { lang } = useLanguage();
+  const isAdmin = session?.role === 'admin';
   const meta = TARGET_META[target];
 
   const { data, loading, refresh, mutate, error } = useUniversityData<{ users: UserRecord[]; students: StudentRecord[]; staff: StaffRecord[]; majors: MajorRecord[]; units: OrganizationalUnitRecord[]; semesters: SemesterRecord[]; sections: SectionRecord[]; terms: AcademicTermRecord[] }>(
@@ -157,6 +172,9 @@ export default function UserManagementSection({ target }: { target: UserTarget }
 
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
+  const [semesterFilter, setSemesterFilter] = useState('');
+  const [termFilter, setTermFilter] = useState('');
+  const [countFilter, setCountFilter] = useState<StudentCountFilter | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
   const [successMessage, setSuccessMessage] = useState<{ heading: string; line: string; sub?: string; caption: string } | null>(null);
@@ -185,6 +203,7 @@ export default function UserManagementSection({ target }: { target: UserTarget }
   const [semesterId, setSemesterId] = useState('');
   const [sectionId, setSectionId] = useState('');
   const [termId, setTermId] = useState('');
+  const [gender, setGender] = useState<StudentGender | ''>('');
   const [joinedAt, setJoinedAt] = useState('');
   const [hod, setHod] = useState(false);
   const [additionalPosition, setAdditionalPosition] = useState('');
@@ -217,7 +236,7 @@ export default function UserManagementSection({ target }: { target: UserTarget }
     return (data?.units ?? []).find((u) => u.unitCode?.toUpperCase() === code)?.unitId ?? '';
   }, [data?.units, target]);
 
-  const rows: Row[] = useMemo(() => {
+  const allRows: Row[] = useMemo(() => {
     const out: Row[] = [];
     for (const u of data?.users ?? []) {
       if (u.roleName !== meta.roleName) continue;
@@ -239,20 +258,95 @@ export default function UserManagementSection({ target }: { target: UserTarget }
         positions: staffRec?.positions ?? [],
         semester: student?.semesterNo ?? null,
         section: student?.sectionName ?? null,
+        gender: student?.gender ?? null,
         lastLogin: u.lastLogin,
         roleName: u.roleName,
         isActive: u.isActive,
       });
     }
+    return out;
+  }, [data?.users, staffByUser, studentsByUser, meta.roleName, staffPosition, target]);
+
+  // The Term filter drives the Semester filter: a Midterm term offers the odd
+  // semesters (1, 3, 5, 7), a Final term the even ones (2, 4, 6, 8) and a
+  // regular term every semester.
+  const selectedTerm = useMemo(
+    () => (data?.terms ?? []).find((t) => t.termId === termFilter) ?? null,
+    [data?.terms, termFilter],
+  );
+  const semesterOptions = useMemo(() => {
+    const all = [...new Set((data?.semesters ?? []).map((s) => s.semesterNo))]
+      .filter((n) => typeof n === 'number')
+      .sort((a, b) => a - b);
+    return semestersOfTermIn(selectedTerm, all);
+  }, [data?.semesters, selectedTerm]);
+  // A semester that the picked term does not offer anymore resets the filter.
+  const effSemesterFilter = semesterOptions.map((no) => String(no)).includes(semesterFilter)
+    ? semesterFilter
+    : '';
+
+  // The semester filter narrows the list and the count cards.
+  const semesterRows = useMemo(() => {
+    if (target !== 'students' || !effSemesterFilter) return allRows;
+    return allRows.filter((r) => String(r.semester ?? '') === effSemesterFilter);
+  }, [allRows, effSemesterFilter, target]);
+
+  // The counts of the count cards — they follow the semester filter.
+  const studentCounts = useMemo(() => {
+    const list = target === 'students' ? semesterRows : [];
+    const byMajor = (code: string) => list.filter((r) => r.major === code).length;
+    return {
+      total: list.length,
+      CS: byMajor('CS'),
+      CT: byMajor('CT'),
+      CST: byMajor('CST'),
+      MALE: list.filter((r) => r.gender === 'MALE').length,
+      FEMALE: list.filter((r) => r.gender === 'FEMALE').length,
+      unspecified: list.filter((r) => !r.gender).length,
+    };
+  }, [semesterRows, target]);
+
+  // The rows of the list: semester filter + the clicked count card + search.
+  const rows: Row[] = useMemo(() => {
     const q = search.toLowerCase();
-    return out.filter(
-      (r) =>
+    return semesterRows.filter((r) => {
+      const matchesSearch =
         r.name.toLowerCase().includes(q) ||
         r.email.toLowerCase().includes(q) ||
         r.rollNo.toLowerCase().includes(q) ||
-        r.staffNo.toLowerCase().includes(q)
-    );
-  }, [data?.users, staffByUser, studentsByUser, meta.roleName, staffPosition, target, search]);
+        r.staffNo.toLowerCase().includes(q);
+      if (!matchesSearch) return false;
+      if (countFilter?.kind === 'major') return r.major === countFilter.value;
+      if (countFilter?.kind === 'gender') return r.gender === countFilter.value;
+      return true;
+    });
+  }, [semesterRows, search, countFilter]);
+
+  /** Clicking the active card again clears the filter. */
+  const toggleCountFilter = (filter: StudentCountFilter | null) => {
+    setPage(0);
+    setCountFilter((prev) => {
+      if (!filter) return null;
+      if (prev?.kind === filter.kind && prev.value === filter.value) return null;
+      return filter;
+    });
+  };
+
+  // The clickable count cards of the student page.
+  const studentCountCards: {
+    key: string;
+    label: string;
+    value: number;
+    filter: StudentCountFilter | null;
+    desc: string;
+  }[] = [
+    { key: 'total', label: 'Total Students', value: studentCounts.total, filter: null, desc: 'All students of the selection' },
+    { key: 'CS', label: 'CS', value: studentCounts.CS, filter: { kind: 'major', value: 'CS' }, desc: 'Computer Science' },
+    { key: 'CT', label: 'CT', value: studentCounts.CT, filter: { kind: 'major', value: 'CT' }, desc: 'Computer Technology' },
+    { key: 'CST', label: 'CST', value: studentCounts.CST, filter: { kind: 'major', value: 'CST' }, desc: 'Computer Science & Technology' },
+    { key: 'MALE', label: 'Male', value: studentCounts.MALE, filter: { kind: 'gender', value: 'MALE' }, desc: 'Male students' },
+    { key: 'FEMALE', label: 'Female', value: studentCounts.FEMALE, filter: { kind: 'gender', value: 'FEMALE' }, desc: 'Female students' },
+  ];
 
   const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
   const current = Math.min(page, totalPages - 1);
@@ -292,6 +386,7 @@ export default function UserManagementSection({ target }: { target: UserTarget }
     setSemesterId('');
     setSectionId('');
     setTermId('');
+    setGender('');
     setJoinedAt('');
     setHod(false);
     setAdditionalPosition('');
@@ -333,6 +428,7 @@ export default function UserManagementSection({ target }: { target: UserTarget }
             phoneNo: phoneNo || null,
             batchYear: batchYear ? Number(batchYear) : null,
             address: address || null,
+            gender: gender || null,
           }),
         });
         mutate((prev) =>
@@ -417,6 +513,16 @@ export default function UserManagementSection({ target }: { target: UserTarget }
   };
 
   const handleDeleteOne = (row: Row) => setConfirmDelete({ kind: 'one', row });
+
+  /**
+   * The row action menu opens on focus, so the focus is dropped again once
+   * an action was picked — otherwise the menu stays open on top of the page.
+   */
+  const closeRowMenu = () => {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  };
 
   const handleBulkDelete = () => {
     if (selected.size === 0) return;
@@ -513,6 +619,7 @@ export default function UserManagementSection({ target }: { target: UserTarget }
             phoneNo: fields.phoneNo || null,
             address: fields.address || null,
             batchYear: fields.batchYear ? Number(fields.batchYear) : null,
+            gender: fields.gender,
           }),
         });
       } else if (target !== 'admins') {
@@ -597,21 +704,23 @@ export default function UserManagementSection({ target }: { target: UserTarget }
           <p style={{ fontSize: 14, color: 'var(--text-light)' }}>{meta.subtitle}</p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            onClick={() => {
-              setSelectMode((v) => !v);
-              setSelected(new Set());
-            }}
-            className="btn btn-sm gap-1.5"
-            style={{
-              color: selectMode ? 'var(--primary)' : 'var(--text-light)',
-              border: '1.5px solid var(--surface-border)',
-              background: selectMode ? 'rgba(40,114,161,0.1)' : 'transparent',
-            }}
-            title="Select multiple rows to delete at once"
-          >
-            <CheckSquare size={14} /> {selectMode ? 'Done Selecting' : 'Select Multiple'}
-          </button>
+          {isAdmin && (
+            <button
+              onClick={() => {
+                setSelectMode((v) => !v);
+                setSelected(new Set());
+              }}
+              className="btn btn-sm gap-1.5"
+              style={{
+                color: selectMode ? 'var(--primary)' : 'var(--text-light)',
+                border: '1.5px solid var(--surface-border)',
+                background: selectMode ? 'rgba(40,114,161,0.1)' : 'transparent',
+              }}
+              title="Select multiple rows to delete at once"
+            >
+              <CheckSquare size={14} /> {selectMode ? 'Done Selecting' : 'Select Multiple'}
+            </button>
+          )}
           {target !== 'admins' && (
             <button
               onClick={() => setShowImport(true)}
@@ -646,6 +755,94 @@ export default function UserManagementSection({ target }: { target: UserTarget }
               ))}
               {importReport.errors.length > 20 && <li>...and {importReport.errors.length - 20} more</li>}
             </ul>
+          )}
+        </div>
+      )}
+
+      {target === 'students' && (
+        <div style={{ marginBottom: 18 }}>
+          {/* Term + Semester filters — the semester options follow the term. */}
+          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+            <label style={{ ...labelStyle, marginBottom: 0 }}>
+              Term
+              <select
+                value={termFilter}
+                onChange={(e) => {
+                  setTermFilter(e.target.value);
+                  setPage(0);
+                }}
+                style={{ ...inputStyle, width: 200, marginTop: 5 }}
+              >
+                <option value="">All terms</option>
+                {(data?.terms ?? []).map((t) => (
+                  <option key={t.termId} value={t.termId}>{termLabel(t)}</option>
+                ))}
+              </select>
+            </label>
+            <label style={{ ...labelStyle, marginBottom: 0 }}>
+              Semester
+              <select
+                value={effSemesterFilter}
+                onChange={(e) => {
+                  setSemesterFilter(e.target.value);
+                  setPage(0);
+                }}
+                style={{ ...inputStyle, width: 180, marginTop: 5 }}
+              >
+                <option value="">All semesters</option>
+                {semesterOptions.map((no) => (
+                  <option key={no} value={String(no)}>Semester {no}</option>
+                ))}
+              </select>
+            </label>
+            {countFilter && (
+              <button
+                onClick={() => toggleCountFilter(null)}
+                className="btn btn-sm gap-1.5"
+                style={{ color: 'var(--accent)', border: '1.5px solid var(--surface-border)', background: 'transparent' }}
+              >
+                <X size={13} /> Clear{' '}
+                {countFilter.kind === 'major' ? countFilter.value : countFilter.value === 'MALE' ? 'Male' : 'Female'} filter
+              </button>
+            )}
+          </div>
+
+          {/* Clickable count cards — every card has the same size, the gap
+              keeps them apart, and clicking one filters the list below. */}
+          <div
+            className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3"
+            style={{ background: 'var(--divider)', border: '1.5px solid var(--surface-border)', borderRadius: 'var(--radius-lg)', padding: 12 }}
+          >
+            {studentCountCards.map((card) => {
+              const active = card.filter === null
+                ? countFilter === null
+                : countFilter?.kind === card.filter.kind && countFilter.value === card.filter.value;
+              return (
+                <button
+                  key={card.key}
+                  onClick={() => toggleCountFilter(card.filter)}
+                  title={`${card.label} — click to filter the list`}
+                  data-count-card={card.key}
+                  className="stat text-left cursor-pointer w-full h-full"
+                  style={{
+                    background: active ? 'rgba(40,114,161,0.10)' : 'var(--surface)',
+                    border: active ? '1.5px solid var(--primary)' : '1.5px solid var(--surface-border)',
+                    borderRadius: 'var(--radius-md)',
+                    padding: '14px 18px',
+                    minHeight: 96,
+                  }}
+                >
+                  <div className="stat-title" style={{ fontSize: 12, color: 'var(--text-light)' }}>{card.label}</div>
+                  <div className="stat-value" style={{ fontSize: 26, color: 'var(--accent)' }}>{card.value}</div>
+                  <div className="stat-desc" style={{ fontSize: 11, color: 'var(--text-lighter)' }}>{card.desc}</div>
+                </button>
+              );
+            })}
+          </div>
+          {studentCounts.unspecified > 0 && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-lighter)', marginTop: 8 }}>
+              {studentCounts.unspecified} student(s) of this selection have no gender recorded yet.
+            </div>
           )}
         </div>
       )}
@@ -725,7 +922,12 @@ export default function UserManagementSection({ target }: { target: UserTarget }
               {(target === 'students' || target === 'admins') && (
                 <div className="text-xs mt-0.5" style={{ color: 'var(--text-lighter)' }}>
                   {target === 'students'
-                    ? [row.major, row.semester ? `Semester ${row.semester}` : null, row.section].filter(Boolean).join(' \u2022 ') || row.roleName
+                    ? [
+                        row.major,
+                        row.semester ? `Semester ${row.semester}` : null,
+                        row.section,
+                        row.gender === 'MALE' ? 'Male' : row.gender === 'FEMALE' ? 'Female' : null,
+                      ].filter(Boolean).join(' \u2022 ') || row.roleName
                     : 'System Admin'}
                 </div>
               )}
@@ -740,34 +942,86 @@ export default function UserManagementSection({ target }: { target: UserTarget }
               )}
             </div>
             <span
-              className="badge badge-sm"
+              className="badge badge-sm shrink-0"
               style={{ background: row.isActive ? 'rgba(52,211,153,0.15)' : 'rgba(248,113,113,0.15)', color: row.isActive ? '#16a34a' : '#dc2626', border: 'none' }}
             >
               {row.isActive ? 'Active' : 'Inactive'}
             </span>
-            <button
-              onClick={() => openEdit(row)}
-              className="btn btn-ghost btn-sm gap-1.5"
-              style={iconBtn}
-              title="Edit account"
-            >
-              <Pencil size={13} /> Edit
-            </button>
-            <button
-              onClick={() => handleToggleActive(row)}
-              className="btn btn-ghost btn-sm gap-1.5"
-              style={{ color: 'var(--text-light)', border: '1.5px solid var(--surface-border)' }}
-            >
-              <Power size={13} /> {row.isActive ? 'Deactivate' : 'Activate'}
-            </button>
-            <button
-              onClick={() => handleDeleteOne(row)}
-              className="btn btn-ghost btn-sm gap-1.5"
-              style={{ color: '#dc2626', border: '1.5px solid #dc2626' }}
-              title="Delete account"
-            >
-              <Trash2 size={13} /> Delete
-            </button>
+            {/* Desktop: the actions sit next to the row. */}
+            {(isAdmin || target === 'students') && (
+              <div className="hidden md:flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() => openEdit(row)}
+                  className="btn btn-ghost btn-sm gap-1.5"
+                  style={iconBtn}
+                  title="Edit account"
+                >
+                  <Pencil size={13} /> Edit
+                </button>
+                {isAdmin && (
+                  <>
+                    <button
+                      onClick={() => handleToggleActive(row)}
+                      className="btn btn-ghost btn-sm gap-1.5"
+                      style={{ color: 'var(--text-light)', border: '1.5px solid var(--surface-border)' }}
+                    >
+                      <Power size={13} /> {row.isActive ? 'Deactivate' : 'Activate'}
+                    </button>
+                    <button
+                      onClick={() => handleDeleteOne(row)}
+                      className="btn btn-ghost btn-sm gap-1.5"
+                      style={{ color: '#dc2626', border: '1.5px solid #dc2626' }}
+                      title="Delete account"
+                    >
+                      <Trash2 size={13} /> Delete
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+            {/* Phone: one vertical three-dots button opens the actions. */}
+            {(isAdmin || target === 'students') && (
+              <div className="dropdown dropdown-end md:hidden shrink-0">
+                <button
+                  tabIndex={0}
+                  onClick={(e) => e.stopPropagation()}
+                  className="btn btn-ghost btn-sm btn-square"
+                  style={iconBtn}
+                  title="Account actions"
+                  aria-label="Account actions"
+                >
+                  <EllipsisVertical size={16} />
+                </button>
+                <ul
+                  tabIndex={0}
+                  className="dropdown-content menu menu-sm bg-base-100 rounded-box z-50 w-44 shadow-lg border"
+                  style={{ borderColor: 'var(--surface-border)' }}
+                >
+                  <li>
+                    <button onClick={() => { closeRowMenu(); openEdit(row); }}>
+                      <Pencil size={13} /> Edit
+                    </button>
+                  </li>
+                  {isAdmin && (
+                    <>
+                      <li>
+                        <button onClick={() => { closeRowMenu(); void handleToggleActive(row); }}>
+                          <Power size={13} /> {row.isActive ? 'Deactivate' : 'Activate'}
+                        </button>
+                      </li>
+                      <li>
+                        <button
+                          onClick={() => { closeRowMenu(); handleDeleteOne(row); }}
+                          style={{ color: '#dc2626' }}
+                        >
+                          <Trash2 size={13} /> Delete
+                        </button>
+                      </li>
+                    </>
+                  )}
+                </ul>
+              </div>
+            )}
           </div>
         ))}
         {rows.length > 0 && (
@@ -885,8 +1139,16 @@ export default function UserManagementSection({ target }: { target: UserTarget }
                     <select style={inputStyle} value={termId} onChange={(e) => setTermId(e.target.value)}>
                       <option value="">Select term...</option>
                       {(data?.terms ?? []).map((t) => (
-                        <option key={t.termId} value={t.termId}>{t.academicYear} — {t.status}</option>
+                        <option key={t.termId} value={t.termId}>{termLabel(t)}</option>
                       ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label style={labelStyle}>Gender</label>
+                    <select style={inputStyle} value={gender} onChange={(e) => setGender(e.target.value as StudentGender | '')}>
+                      <option value="">Not specified</option>
+                      <option value="MALE">Male</option>
+                      <option value="FEMALE">Female</option>
                     </select>
                   </div>
                   <div>
@@ -991,16 +1253,109 @@ export default function UserManagementSection({ target }: { target: UserTarget }
         </div>
       )}
 
-      {showImport && (
+      {showImport && (() => {
+        const sampleCtx = {
+          majors: data?.majors ?? [],
+          sections: data?.sections ?? [],
+          units: data?.units ?? [],
+        };
+        const activeLang = lang === 'my' ? 'my' : 'en';
+        const sampleSpec = getUserSampleSpec(target, sampleCtx, activeLang);
+        return (
         <div style={overlayStyle}>
-          <div className="bg-base-100 w-full max-w-md" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
+          <div className="bg-base-100 w-full max-w-3xl max-h-[90vh] flex flex-col" style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px', borderBottom: '1px solid var(--surface)' }}>
               <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Upload size={15} /> Import {EMPTY_LABEL[target]} from Excel
+                <FileSpreadsheet size={16} style={{ color: 'var(--primary)' }} /> Import {EMPTY_LABEL[target]} from Excel
               </div>
               <button onClick={() => { setShowImport(false); setStagedFile(null); }} className="btn btn-ghost btn-sm btn-circle" style={{ color: 'var(--text-light)' }}>✕</button>
             </div>
-            <div className="p-5">
+            <div className="p-5 overflow-y-auto space-y-4">
+              <div
+                style={{
+                  border: '1px solid var(--surface-border)',
+                  borderRadius: 'var(--radius-md)',
+                  background: 'var(--divider)',
+                  padding: '12px 14px',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--accent)' }}>
+                      {activeLang === 'my' ? 'နမူနာ Excel ဖွဲ့စည်းပုံ' : 'Sample Excel Structure'}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-lighter)' }}>
+                      {sampleSpec.notes[0]} {sampleSpec.notes[1]}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadUserSampleExcel(target, sampleCtx, 'en')
+                          .then(() => toast.success(`Downloaded sample-${target}-import-en.xlsx`))
+                          .catch(() => toast.error('Could not generate sample Excel file'));
+                      }}
+                      className="btn btn-xs gap-1.5 cursor-pointer"
+                      style={{
+                        background: 'var(--surface)',
+                        color: 'var(--primary)',
+                        border: '1.5px solid var(--primary)',
+                        fontWeight: 600,
+                      }}
+                    >
+                      <Download size={12} /> Sample Excel (EN)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadUserSampleExcel(target, sampleCtx, 'my')
+                          .then(() => toast.success(`Downloaded sample-${target}-import-my.xlsx`))
+                          .catch(() => toast.error('Could not generate sample Excel file'));
+                      }}
+                      className="btn btn-xs gap-1.5 cursor-pointer"
+                      style={{
+                        background: 'var(--primary)',
+                        color: '#fff',
+                        border: '1.5px solid var(--primary)',
+                        fontWeight: 600,
+                      }}
+                    >
+                      <Download size={12} /> နမူနာ Excel (မြန်မာ)
+                    </button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto" style={{ borderRadius: 'var(--radius-sm)', border: '1px solid var(--surface-border)', background: 'var(--surface)' }}>
+                  <table className="table table-xs w-full" style={{ fontSize: 11.5 }}>
+                    <thead>
+                      <tr style={{ background: 'rgba(30,78,121,0.1)', color: 'var(--accent)' }}>
+                        {sampleSpec.headers.map((h) => (
+                          <th key={h} className="whitespace-nowrap font-semibold">{h}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sampleSpec.rows.map((r, ri) => (
+                        <tr key={ri}>
+                          {r.map((cell, ci) => (
+                            <td key={ci} className="whitespace-nowrap" style={{ color: cell ? 'var(--text)' : 'var(--text-lighter)' }}>
+                              {cell || '—'}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {sampleSpec.notes.slice(2).length > 0 && (
+                  <div className="mt-2 space-y-0.5" style={{ fontSize: 11, color: 'var(--text-light)' }}>
+                    {sampleSpec.notes.slice(2).map((n, idx) => (
+                      <div key={idx}>• {n}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1020,7 +1375,7 @@ export default function UserManagementSection({ target }: { target: UserTarget }
                   border: `1.5px dashed ${dragOver ? 'var(--primary)' : 'var(--surface-border)'}`,
                   borderRadius: 'var(--radius-md)',
                   background: dragOver ? 'rgba(40,114,161,0.08)' : 'var(--divider)',
-                  padding: '28px 20px',
+                  padding: '24px 20px',
                   textAlign: 'center',
                   cursor: 'pointer',
                 }}
@@ -1033,14 +1388,14 @@ export default function UserManagementSection({ target }: { target: UserTarget }
                     </div>
                   </div>
                 ) : (
-                  <>
+                  <div className="flex flex-col items-center">
                     <Upload size={22} style={{ color: 'var(--text-lighter)' }} />
                     <div className="text-sm mt-2" style={{ color: 'var(--text-light)' }}>Drag &amp; drop your Excel file here</div>
                     <div className="text-xs mt-1" style={{ color: 'var(--text-lighter)' }}>or click to browse (.xlsx, .xls)</div>
-                  </>
+                  </div>
                 )}
               </div>
-              <div className="flex items-center justify-end gap-2 mt-5">
+              <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   onClick={() => { setShowImport(false); setStagedFile(null); }}
                   className="btn btn-ghost btn-sm"
@@ -1060,7 +1415,8 @@ export default function UserManagementSection({ target }: { target: UserTarget }
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {confirmDelete && (
         <div style={overlayStyle}>
@@ -1179,6 +1535,7 @@ function EditModal({ target, row, studentsByUser, staffByUser, majors, semesters
   const [semesterId, setSemesterId] = useState(student?.semesterId ?? '');
   const [sectionId, setSectionId] = useState(student?.sectionId ?? '');
   const [termId, setTermId] = useState(student?.termId ?? '');
+  const [gender, setGender] = useState<StudentGender | ''>(student?.gender ?? '');
   const [phoneNo, setPhoneNo] = useState(row.phoneNo ?? '');
   const [batchYear, setBatchYear] = useState(() => {
     const v = student?.batchYear ?? staffRec?.batchYear;
@@ -1243,6 +1600,7 @@ function EditModal({ target, row, studentsByUser, staffByUser, majors, semesters
       address,
       joinedAt,
       positions: finalPositions,
+      gender: gender || null,
     });
   };
 
@@ -1302,8 +1660,16 @@ function EditModal({ target, row, studentsByUser, staffByUser, majors, semesters
                 <select style={inputStyle} value={termId} onChange={(e) => setTermId(e.target.value)}>
                   <option value="">Select term...</option>
                   {terms.map((t) => (
-                    <option key={t.termId} value={t.termId}>{t.academicYear} — {t.status}</option>
+                    <option key={t.termId} value={t.termId}>{termLabel(t)}</option>
                   ))}
+                </select>
+              </div>
+              <div>
+                <label style={labelStyle}>Gender</label>
+                <select style={inputStyle} value={gender ?? ''} onChange={(e) => setGender(e.target.value as StudentGender | '')}>
+                  <option value="">Not specified</option>
+                  <option value="MALE">Male</option>
+                  <option value="FEMALE">Female</option>
                 </select>
               </div>
             </>

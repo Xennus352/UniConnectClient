@@ -1,0 +1,11 @@
+node_modules
+.next
+.git
+.gitignore
+*.tsbuildinfo
+npm-debug.log*
+.env
+.env.*
+!.env.local.example
+!.env.migration.local.example
+docker_uniconnect_clone_data

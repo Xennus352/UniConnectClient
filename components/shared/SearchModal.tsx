@@ -3,12 +3,23 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { Search, X, Hash, Users, Newspaper, TrendingUp } from 'lucide-react';
-import { useSupabase } from '@/utils/supabase/client';
-import { useFeedPosts } from '@/lib/supabase/hooks';
+import { useFeedPosts } from '@/lib/hooks';
 import { useUniversityPeople } from './useUniversityPeople';
 import { useSession } from './session';
 
 type Tab = 'posts' | 'people' | 'hashtags';
+
+function stripHtmlPreview(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 interface SearchModalProps {
   open: boolean;
@@ -21,8 +32,7 @@ export default function SearchModal({ open, onClose }: SearchModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
-  const supabase = useSupabase();
-  const { posts } = useFeedPosts(supabase);
+  const { posts } = useFeedPosts(open);
   const { people: allUsers } = useUniversityPeople();
 
   useEffect(() => {
@@ -109,9 +119,11 @@ export default function SearchModal({ open, onClose }: SearchModalProps) {
         color: 'var(--text)',
         padding: 0,
         margin: 'auto',
-        width: 'min(720px, calc(100vw - 32px))',
-        maxHeight: 'min(680px, calc(100vh - 48px))',
-        boxShadow: '0 24px 64px rgba(0,0,0,0.5)',
+        width: 'min(96vw, 920px)',
+        maxHeight: 'min(90dvh, 760px)',
+        boxShadow: '0 24px 64px rgba(0,0,0,0.45)',
+        backdropFilter: 'saturate(210%) blur(32px)',
+        WebkitBackdropFilter: 'saturate(210%) blur(32px)',
       }}
     >
       <div style={{ padding: '18px 22px 12px', borderBottom: '1px solid var(--surface)' }}>
@@ -186,7 +198,7 @@ export default function SearchModal({ open, onClose }: SearchModalProps) {
                     <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--accent)' }}>{p.author_name}</span>
                     <span style={{ fontSize: 11, color: 'var(--text-lighter)' }}>{new Date(p.created_at).toLocaleDateString()}</span>
                   </div>
-                  <div style={{ fontSize: 12.5, color: 'var(--text)', marginTop: 2, lineHeight: 1.4, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{p.content}</div>
+                  <div style={{ fontSize: 13.5, color: 'var(--text)', marginTop: 2, lineHeight: 1.45, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{stripHtmlPreview(p.content ?? '')}</div>
                 </div>
                 <span className="ml-auto text-xs shrink-0" style={{ color: 'var(--primary)' }}>Open post →</span>
               </button>

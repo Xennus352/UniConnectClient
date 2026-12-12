@@ -5,13 +5,12 @@ import { motion, AnimatePresence } from 'framer-motion';
 import Link from 'next/link';
 import { Heart, MessageCircle, Share2, Plus, X, Send, Play, Trash2, Music2, Clapperboard, Loader2, Download } from 'lucide-react';
 import { toast } from 'sonner';
-import { useSupabase } from '@/utils/supabase/client';
-import { useActivities, useActivityLikes, useActivityComments, useActivityShares } from '@/lib/supabase/hooks';
-import type { Activity, ActivityComment } from '@/lib/supabase/hooks';
+import { useActivities, useActivityLikes, useActivityComments, useActivityShares } from '@/lib/hooks';
+import type { Activity, ActivityComment } from '@/lib/hooks';
 import { useSession } from './session';
 import ShareModal from './ShareModal';
 import type { UniversityPerson } from './useUniversityPeople';
-import { usePostImageDownload } from '@/lib/supabase/usePostImage';
+import { usePostImageDownload } from '@/lib/usePostImage';
 
 const KIND_GRADIENTS: Record<string, string> = {
   text: 'linear-gradient(160deg, #0f2027, #203a43, #2c5364)',
@@ -84,12 +83,11 @@ function ActivityMedia({ activity, videoRef }: { activity: Activity; videoRef?: 
 }
 
 function ActivitySlide({ activity, playing, onTogglePlay, onOpenComments, canManage, onDelete, videoRef }: ActivitySlideProps) {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const me = session?.email ?? '';
-  const { liked, likes } = useActivityLikes(supabase, activity.id, me);
-  const { comments } = useActivityComments(supabase, activity.id);
-  const { shares } = useActivityShares(supabase, activity.id);
+  const { liked, likes } = useActivityLikes(activity.id, me);
+  const { comments } = useActivityComments(activity.id);
+  const { shares } = useActivityShares(activity.id);
   const [optimisticLiked, setOptimisticLiked] = useState<boolean | null>(null);
   const [optimisticLikes, setOptimisticLikes] = useState<number | null>(null);
   const [likePulse, setLikePulse] = useState(0);
@@ -346,12 +344,11 @@ function ActivitySlide({ activity, playing, onTogglePlay, onOpenComments, canMan
 }
 
 function CommentsPanel({ activity, onClose }: { activity: Activity; onClose: () => void }) {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const me = session?.email ?? '';
   const myName = session?.name ?? me;
   const meInitials = session?.initials ?? 'U';
-  const { comments, loading } = useActivityComments(supabase, activity.id);
+  const { comments, loading } = useActivityComments(activity.id);
   const [text, setText] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
@@ -475,7 +472,6 @@ interface UploadModalProps {
 }
 
 function UploadModal({ onClose, onPosted }: UploadModalProps) {
-  const supabase = useSupabase();
   const [kind, setKind] = useState<'video' | 'photo' | 'text'>('video');
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
@@ -508,19 +504,18 @@ function UploadModal({ onClose, onPosted }: UploadModalProps) {
     if (kind !== 'text' && !file) { toast.error(kind === 'video' ? 'Choose a video to upload' : 'Choose a photo to upload'); return; }
     if (kind === 'text' && !caption.trim()) { toast.error('Write something first'); return; }
     setUploading(true);
-    let uploadedPath: string | null = null;
+    let uploadedKey: string | null = null;
     try {
       let mediaUrl: string | null = null;
       if (file) {
-        const fileExt = file.name.split('.').pop()?.toLowerCase() || (kind === 'video' ? 'mp4' : 'jpg');
-        const fileName = `${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
-        const { error: uploadError } = await supabase.storage
-          .from('activity-media')
-          .upload(fileName, file, { contentType: file.type });
-        if (uploadError) throw new Error(uploadError.message || 'Could not upload media');
-        uploadedPath = fileName;
-        const { data: urlData } = supabase.storage.from('activity-media').getPublicUrl(fileName);
-        mediaUrl = urlData.publicUrl;
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('folder', 'activity-media');
+        const uploadRes = await fetch('/api/uploads', { method: 'POST', body: formData });
+        const uploadData = (await uploadRes.json().catch(() => ({}))) as { url?: string; key?: string; message?: string };
+        if (!uploadRes.ok || !uploadData.url) throw new Error(uploadData.message || 'Could not upload media');
+        uploadedKey = uploadData.key ?? null;
+        mediaUrl = uploadData.url;
       }
       const res = await fetch('/api/activities', {
         method: 'POST',
@@ -537,8 +532,8 @@ function UploadModal({ onClose, onPosted }: UploadModalProps) {
       onPosted();
       onClose();
     } catch (err) {
-      if (uploadedPath) {
-        await supabase.storage.from('activity-media').remove([uploadedPath]).catch(() => null);
+      if (uploadedKey) {
+        await fetch(`/api/uploads?key=${encodeURIComponent(uploadedKey)}`, { method: 'DELETE' }).catch(() => null);
       }
       toast.error(err instanceof Error ? err.message : 'Could not post activity');
     } finally {
@@ -662,12 +657,11 @@ function UploadModal({ onClose, onPosted }: UploadModalProps) {
 }
 
 export default function ActivitySection() {
-  const supabase = useSupabase();
   const { user: session } = useSession();
   const role = session?.role ?? '';
   const canUpload = role === 'admin' || role === 'student-affair';
 
-  const { activities, loading, hasError, refresh, loadMore, hasMore, loadingMore } = useActivities(supabase);
+  const { activities, loading, hasError, refresh, loadMore, hasMore, loadingMore } = useActivities();
   const list = activities ?? [];
   const [showUpload, setShowUpload] = useState(false);
   const [commentsFor, setCommentsFor] = useState<Activity | null>(null);
