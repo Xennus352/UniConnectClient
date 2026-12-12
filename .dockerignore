@@ -1,11 +1,62 @@
+# Dependencies
 node_modules
+.pnp
+.pnp.js
+
+# Build outputs
 .next
-.git
-.gitignore
-*.tsbuildinfo
-npm-debug.log*
+out
+build
+dist
+
+# Environment files
 .env
-.env.*
-!.env.local.example
-!.env.migration.local.example
-docker_uniconnect_clone_data
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.log
+
+# IDE
+.idea
+.vscode
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+coverage
+.nyc_output
+
+# Misc
+*.tsbuildinfo
+.eslintcache
+
+# Project-specific
+uploads/*
+!uploads/seed-media/
+android-app/
+scripts/migration/tests/
+*.apk
+*.jks
+*.idsig
+
+# Docker
+Dockerfile*
+docker-compose*
+.dockerignore
+
+# Vercel
+.vercel
+
+# Supabase
+supabase/.temp
