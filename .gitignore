@@ -46,6 +46,8 @@ next-env.d.ts
 # local database export archive
 /docker_uniconnect_clone_data/
 
-# android build artifacts
+# android build artifacts & signing keystore
+/android-app/build/
 /android-app/app/build/
 /android-app/.gradle/
+/android-app/*.jks
