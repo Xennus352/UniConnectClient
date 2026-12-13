@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import Link from 'next/link';
-import { Heart, MessageCircle, Share2, Plus, X, Send, Play, Trash2, Music2, Clapperboard, Loader2, Download } from 'lucide-react';
+import { Heart, MessageCircle, Share2, Plus, X, Send, Play, Trash2, Music2, Clapperboard, Loader2, Download, Volume2, VolumeX } from 'lucide-react';
 import { toast } from 'sonner';
 import { useActivities, useActivityLikes, useActivityComments, useActivityShares } from '@/lib/hooks';
 import type { Activity, ActivityComment } from '@/lib/hooks';
@@ -39,14 +39,14 @@ interface ActivitySlideProps {
   videoRef: (node: HTMLVideoElement | null) => void;
 }
 
-function ActivityMedia({ activity, videoRef }: { activity: Activity; videoRef?: (node: HTMLVideoElement | null) => void }) {
+function ActivityMedia({ activity, videoRef, muted = true }: { activity: Activity; videoRef?: (node: HTMLVideoElement | null) => void; muted?: boolean }) {
   if (activity.kind === 'video' && activity.media_url) {
     return (
       <video
         ref={videoRef}
         src={activity.media_url}
         className="w-full h-full object-cover"
-        muted
+        muted={muted}
         loop
         playsInline
         preload="metadata"
@@ -84,6 +84,7 @@ function ActivitySlide({ activity, playing, onTogglePlay, onOpenComments, canMan
   const [showShare, setShowShare] = useState(false);
   const [shareMsg, setShareMsg] = useState('');
   const [downloading, setDownloading] = useState(false);
+  const [muted, setMuted] = useState(true);
 
   const downloadVideo = async () => {
     if (!activity.media_url || downloading) return;
@@ -174,20 +175,31 @@ function ActivitySlide({ activity, playing, onTogglePlay, onOpenComments, canMan
         onClick={onTogglePlay}
         aria-label={playing ? 'Pause' : 'Play'}
       >
-        <ActivityMedia activity={activity} videoRef={videoRef} />
+        <ActivityMedia activity={activity} videoRef={videoRef} muted={muted} />
       </button>
 
       {activity.kind === 'video' && activity.media_url && (
-        <button
-          type="button"
-          onClick={downloadVideo}
-          disabled={downloading}
-          title="Download video"
-          className="absolute top-3 right-3 z-20 w-9 h-9 rounded-full flex items-center justify-center transition-transform hover:scale-110"
-          style={{ background: 'rgba(0,0,0,0.45)', backdropFilter: 'blur(4px)' }}
-        >
-          {downloading ? <Loader2 size={17} className="animate-spin text-white" /> : <Download size={17} color="#fff" />}
-        </button>
+        <div className="absolute top-3 right-3 z-20 flex flex-col items-end gap-2">
+          <button
+            type="button"
+            onClick={() => setMuted((m) => !m)}
+            title={muted ? 'Unmute' : 'Mute'}
+            className="w-9 h-9 rounded-full flex items-center justify-center transition-transform hover:scale-110"
+            style={{ background: 'rgba(0,0,0,0.45)', backdropFilter: 'blur(4px)' }}
+          >
+            {muted ? <VolumeX size={17} color="#fff" /> : <Volume2 size={17} color="#fff" />}
+          </button>
+          <button
+            type="button"
+            onClick={downloadVideo}
+            disabled={downloading}
+            title="Download video"
+            className="w-9 h-9 rounded-full flex items-center justify-center transition-transform hover:scale-110"
+            style={{ background: 'rgba(0,0,0,0.45)', backdropFilter: 'blur(4px)' }}
+          >
+            {downloading ? <Loader2 size={17} className="animate-spin text-white" /> : <Download size={17} color="#fff" />}
+          </button>
+        </div>
       )}
 
       {/* Dark gradient overlays for readability */}
