@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { CalendarCheck, MapPin, Users, Plus, X, Trash2, Image as ImageIcon } from 'lucide-react';
+import { CalendarCheck, MapPin, Users, Plus, X, Trash2, Image as ImageIcon, Edit2, Save, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useEvents, useEventRegistrations } from '@/lib/hooks';
 import { useSession } from './session';
@@ -29,6 +29,16 @@ function formatDate(ts: number): string {
   });
 }
 
+function formatDateTimeLocal(ts: number): string {
+  const d = new Date(ts);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hours = String(d.getHours()).padStart(2, '0');
+  const minutes = String(d.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day}T${hours}:${minutes}`;
+}
+
 export default function EventsSection() {
   const { user: session } = useSession();
   const me = session?.email ?? '';
@@ -41,8 +51,9 @@ export default function EventsSection() {
 
   const [filter, setFilter] = useState('All Events');
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<EventRow | null>(null);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ title: '', description: '', location: '', category: 'Other', date: '', maxAttendees: '' });
+  const [form, setForm] = useState({ title: '', description: '', location: '', category: 'Other', date: '', maxAttendees: '' as string | number });
   const [selectedImage, setSelectedImage] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [isPrivate, setIsPrivate] = useState(false);
@@ -82,6 +93,72 @@ export default function EventsSection() {
     setSelectedImage(null);
     setImagePreview(null);
     setIsPrivate(false);
+    setEditing(null);
+  };
+
+  const handleEdit = (event: EventRow) => {
+    setForm({
+      title: event.title,
+      description: event.description ?? '',
+      location: event.location ?? '',
+      category: event.category,
+      date: formatDateTimeLocal(event.event_date),
+      maxAttendees: event.max_attendees ?? '',
+    });
+    setSelectedImage(null);
+    setImagePreview(event.image_url ?? null);
+    setIsPrivate(event.visibility === 'private');
+    setEditing(event);
+    setCreating(true);
+  };
+
+  const handleUpdate = async () => {
+    const title = form.title.trim();
+    const dateMs = form.date ? new Date(form.date).getTime() : NaN;
+    if (!title) { toast.error('Event title is required'); return; }
+    if (!Number.isFinite(dateMs)) { toast.error('Please choose an event date'); return; }
+    if (!editing) return;
+    setSaving(true);
+    let uploadedKey: string | null = null;
+    try {
+      let imageUrl: string | null = editing.image_url ?? null;
+      if (selectedImage) {
+        const uploadBody = new FormData();
+        uploadBody.append('folder', 'event-images');
+        uploadBody.append('file', selectedImage);
+        const uploadRes = await fetch('/api/uploads', { method: 'POST', body: uploadBody });
+        const uploadData = await uploadRes.json().catch(() => ({}));
+        if (!uploadRes.ok) throw new Error(uploadData.message || 'Could not upload cover image');
+        uploadedKey = uploadData.key ?? null;
+        imageUrl = uploadData.url ?? null;
+      }
+      const res = await fetch(`/api/events/${editing.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          description: form.description.trim() || undefined,
+          location: form.location.trim() || undefined,
+          category: form.category,
+          eventDate: dateMs,
+          maxAttendees: String(form.maxAttendees).trim() ? Number(form.maxAttendees) : undefined,
+          imageUrl,
+          visibility: isPrivate ? 'private' : 'public',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Could not update event');
+      toast.success('Event updated');
+      setCreating(false);
+      resetForm();
+    } catch (err) {
+      if (uploadedKey) {
+        await fetch(`/api/uploads?key=${encodeURIComponent(uploadedKey)}`, { method: 'DELETE' }).catch(() => null);
+      }
+      toast.error(err instanceof Error ? err.message : 'Could not update event');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleCreate = async () => {
@@ -112,7 +189,7 @@ export default function EventsSection() {
           location: form.location.trim() || undefined,
           category: form.category,
           eventDate: dateMs,
-          maxAttendees: form.maxAttendees.trim() ? Number(form.maxAttendees) : undefined,
+          maxAttendees: String(form.maxAttendees).trim() ? Number(form.maxAttendees) : undefined,
           imageUrl,
           visibility: isPrivate ? 'private' : 'public',
         }),
@@ -316,6 +393,15 @@ export default function EventsSection() {
                     </button>
                     {canDelete && (
                       <button
+                        onClick={() => handleEdit(e)}
+                        title="Edit event"
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--primary)', padding: 4, display: 'flex', alignItems: 'center' }}
+                      >
+                        <Edit2 size={15} />
+                      </button>
+                    )}
+                    {canDelete && (
+                      <button
                         onClick={() => handleDelete(e.id)}
                         title="Delete event"
                         style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-lighter)', padding: 4, display: 'flex', alignItems: 'center' }}
@@ -365,11 +451,11 @@ export default function EventsSection() {
       )}
 
       {creating && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.5)', zIndex: 100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
-          <div className="bg-base-100" style={{ width: '100%', maxWidth: 520, borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: '0 20px 60px rgba(0,0,0,0.3)', overflow: 'hidden' }}>
+        <div className="app-modal-overlay" style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.5)', zIndex: 100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div className="app-modal-panel bg-base-100" style={{ width: '100%', maxWidth: 520, borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: '0 20px 60px rgba(0,0,0,0.3)', overflow: 'hidden' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 22px', borderBottom: '1px solid var(--surface)' }}>
               <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                <CalendarCheck size={16} /> Create Event
+                <CalendarCheck size={16} /> {editing ? 'Edit Event' : 'Create Event'}
               </div>
               <button onClick={() => { setCreating(false); resetForm(); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-lighter)' }}>
                 <X size={18} />
@@ -492,11 +578,11 @@ export default function EventsSection() {
                 </span>
               </div>
               <button
-                onClick={handleCreate}
+                onClick={editing ? handleUpdate : handleCreate}
                 disabled={saving}
                 style={{ width: '100%', background: 'linear-gradient(var(--primary), var(--primary-dark))', color: '#fff', borderRadius: 'var(--radius-sm)', padding: '10px 16px', fontSize: 13, fontWeight: 600, border: 'none', cursor: saving ? 'not-allowed' : 'pointer', boxShadow: '0 4px 14px rgba(35, 96, 138,0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
               >
-                <Plus size={14} /> {saving ? 'Creating...' : 'Create Event'}
+                {editing ? <Save size={14} /> : <Plus size={14} />} {saving ? (editing ? 'Saving...' : 'Creating...') : (editing ? 'Save Changes' : 'Create Event')}
               </button>
             </div>
           </div>

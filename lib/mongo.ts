@@ -35,7 +35,7 @@ async function fixSocialIndexes(db: Db): Promise<void> {
     );
     for (const idx of badPostIndexes) {
       console.log(`[mongo] Dropping bad index ${idx.name} on postLikes`);
-      await postLikes.dropIndex(idx.name);
+      if (idx.name) await postLikes.dropIndex(idx.name);
     }
 
     // Create correct snake_case indexes
@@ -61,7 +61,7 @@ async function fixSocialIndexes(db: Db): Promise<void> {
     );
     for (const idx of badActivityIndexes) {
       console.log(`[mongo] Dropping bad index ${idx.name} on activityLikes`);
-      await activityLikes.dropIndex(idx.name);
+      if (idx.name) await activityLikes.dropIndex(idx.name);
     }
 
     // Create correct snake_case indexes
