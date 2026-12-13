@@ -10,7 +10,6 @@ import type { Activity, ActivityComment } from '@/lib/hooks';
 import { useSession } from './session';
 import ShareModal from './ShareModal';
 import type { UniversityPerson } from './useUniversityPeople';
-import { usePostImageDownload } from '@/lib/usePostImage';
 
 const KIND_GRADIENTS: Record<string, string> = {
   text: 'linear-gradient(160deg, #0f2027, #203a43, #2c5364)',
@@ -41,8 +40,6 @@ interface ActivitySlideProps {
 }
 
 function ActivityMedia({ activity, videoRef }: { activity: Activity; videoRef?: (node: HTMLVideoElement | null) => void }) {
-  const { src, phase } = usePostImageDownload(activity.id);
-
   if (activity.kind === 'video' && activity.media_url) {
     return (
       <video
@@ -56,16 +53,8 @@ function ActivityMedia({ activity, videoRef }: { activity: Activity; videoRef?: 
       />
     );
   }
-  if (activity.kind === 'photo') {
-    const media = src ?? activity.media_url;
-    if (phase === 'downloading' || phase === 'retrying') {
-      return (
-        <div className="w-full h-full flex flex-col items-center justify-center gap-2" style={{ background: 'linear-gradient(160deg, #41295a, #2f0743)' }}>
-          <Loader2 size={22} className="animate-spin text-white/70" />
-        </div>
-      );
-    }
-    if (media) return <img src={media} alt={activity.caption ?? ''} loading="lazy" decoding="async" className="w-full h-full object-cover" />;
+  if (activity.kind === 'photo' && activity.media_url) {
+    return <img src={activity.media_url} alt={activity.caption ?? ''} loading="lazy" decoding="async" className="w-full h-full object-cover" />;
   }
   return (
     <div
@@ -558,12 +547,12 @@ function UploadModal({ onClose, onPosted }: UploadModalProps) {
   );
 
   return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.6)', zIndex: 120, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+    <div className="app-modal-overlay" style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.6)', zIndex: 120, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
       <motion.div
         initial={{ opacity: 0, scale: 0.94, y: 14 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95 }}
-        className="bg-base-100 w-full"
+        className="app-modal-panel bg-base-100 w-full"
         style={{ maxWidth: 480, borderRadius: 'var(--radius-lg)', border: '1px solid var(--surface-border)', boxShadow: '0 20px 60px rgba(0,0,0,0.4)', overflow: 'hidden' }}
       >
         <div className="flex items-center justify-between px-5 py-4" style={{ borderBottom: '1px solid var(--surface)' }}>
